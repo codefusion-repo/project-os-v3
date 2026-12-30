@@ -3,6 +3,7 @@ import re
 import unittest
 import unicodedata
 from pathlib import Path
+from runpy import run_path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +99,13 @@ class Structure(unittest.TestCase):
         self.assertIn("Integraciones → proveedor → Guías oficiales", skills)
         self.assertIn("Omitir", skills)
         self.assertIn("AWS Agent Toolkit", skills)
+        self.assertIn("dependencias obligatorias", skills)
+        catalog = run_path(str(ROOT / "tools/official_skills.py"))["GUIDES"]
+        counts = {name: len(guides) for name, guides in catalog.items()}
+        rows = re.findall(r"^\| ([^|]+) \| (\d+) \|", skills, re.M)
+        self.assertEqual({name: int(count) for name, count in rows}, counts)
+        self.assertIn(f"{len(counts)} integraciones", skills)
+        self.assertIn(f"{sum(counts.values())} guías", skills)
 
     def test_relative_markdown_links(self):
         for path in ROOT.rglob('*.md'):

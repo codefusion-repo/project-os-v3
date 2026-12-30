@@ -6,7 +6,7 @@
 
 ## Qué puedes hacer
 
-Desde la consola de Luchtar (TUI) conectas las herramientas de tus proyectos. Codex CLI y ChatGPT pueden usar esas herramientas, recuperar las mismas decisiones y elegir [guías oficiales](#guías-oficiales) para cada tarea. [Project OS](PROJECT_OS.md) es la metodología que siguen los agentes.
+Conecta tus herramientas en la consola de Luchtar (TUI). Tanto Codex CLI como ChatGPT pueden usarlas con los permisos que les concedas. Ambos siguen la metodología [Project OS](PROJECT_OS.md), recuperan las decisiones del proyecto y eligen [guías oficiales y sus dependencias](#guías-oficiales) según la tarea.
 
 ![Abre Codex en la consola o conecta ChatGPT mediante Local Bridge. Job Monitor muestra los Jobs del Bridge y Luchtar QA registra pruebas en Android.](docs/luchtar.svg)
 
@@ -43,7 +43,7 @@ Trabaja en el sistema de archivos de Linux. Por defecto, Ubuntu no monta automá
 
 ## Configuración inicial
 
-Elige dónde quieres trabajar. Puedes cambiar de agente y conservar la [memoria del proyecto](#proyectos-y-memoria). Los datos que envíes a un modelo en la nube salen del equipo.
+Para empezar desde PowerShell, elige **Abrir Codex**. Si prefieres trabajar desde ChatGPT en el navegador, configura **Local Bridge**. Puedes usar ambos con la misma [memoria del proyecto](#proyectos-y-memoria). Los datos que envíes a un modelo en la nube salen del equipo.
 
 ### Empezar con Codex CLI
 
@@ -51,7 +51,7 @@ En el menú principal, elige **Abrir Codex**. Selecciona la carpeta de tu proyec
 
 Luchtar carga el adaptador Terminal Agent para que Codex consulte Project OS. Puedes pasar a tu [primera tarea](#primera-tarea) sin configurar Local Bridge, abrir WSL a mano ni editar `AGENTS.md`. Al salir de Codex vuelves al menú.
 
-La sesión interactiva tiene acceso a Internet y puede escribir en el proyecto y en carpetas autorizadas de los proveedores. Para otras operaciones puede pedirte permiso. Abrirla no cambia los permisos de las delegaciones autónomas.
+La sesión interactiva puede usar Internet y escribir en el proyecto. Si están disponibles, también puede actualizar las configuraciones locales de Google Cloud, Firebase, Netlify y Sentry. Para otras operaciones puede pedirte permiso. Abrirla no cambia los permisos de las delegaciones autónomas.
 
 ### Conectar con ChatGPT
 
@@ -86,7 +86,7 @@ Todas comparten el usuario de WorkOS, el terminal, las sesiones, la cola y el hi
 
 ## Primera tarea
 
-En Codex escribe en la terminal. En ChatGPT selecciona el complemento de Luchtar e indica la carpeta de Ubuntu en la que quieres trabajar. Prueba la misma petición en cualquiera de los dos.
+En **Codex CLI**, escribe en la terminal que abrió Luchtar. En **ChatGPT**, selecciona el complemento de Luchtar e indica la carpeta del proyecto en Ubuntu. Prueba esta petición en el agente que hayas elegido.
 
 > Aplica PROJECT_OS.md. Confirma la carpeta del proyecto y comprueba qué versiones de Git y Node.js están disponibles. Si falta algo, dime cómo prepararlo. No cambies archivos ni instales nada.
 
@@ -94,14 +94,14 @@ Comprueba que la carpeta coincida con la que elegiste. Cuando trabajes desde Cha
 
 ## Proyectos y memoria
 
-Con la **memoria inteligente** puedes buscar decisiones por tema y recuperar notas relacionadas entre repositorios. Los agentes comparten lo que guardan en el proyecto. Cada conversación mantiene su propio historial.
+La **memoria inteligente** permite buscar decisiones por tema y recuperar notas relacionadas entre repositorios. Los agentes comparten las notas guardadas en el proyecto. Las conversaciones siguen separadas.
 
 En **Proyectos → Crear proyecto**, escribe un nombre y marca con Espacio uno o varios repositorios de GitHub. Si falta alguno, usa **Ingresar ruta de repositorio**. Elige **Guardar proyecto**. Después, sigue la opción que uses.
 
 - **En Codex CLI**, abre uno de esos repositorios desde Luchtar. Codex reconoce el proyecto por su origen Git. La memoria funciona en Ubuntu sin Local Bridge.
 - **En ChatGPT**, conecta Local Bridge y elige **Proyectos → tu proyecto → Mostrar referencia de Browser Chat**. Copia la [entrada de Browser Chat](adapters/browser-chat.md) en las instrucciones privadas del proyecto de ChatGPT y sustituye el JSON vacío por el bloque `project_ref` generado. Nunca lo pegues en el chat, en Git ni en informes.
 
-Si ya usabas Codex, al configurar el Bridge puedes aceptar la copia del historial local. Se conserva el original. Si empezaste con ChatGPT, basta con abrir el repositorio registrado en Codex.
+Si empezaste con Codex, al configurar el Bridge puedes copiar las notas locales del proyecto. Se conserva el historial original. Si empezaste con ChatGPT, basta con abrir el repositorio registrado en Codex.
 
 **Pruébalo con tu API y tu app.** En Codex, pide «Guarda que la API enviará las fechas en UTC para evitar errores de zona horaria». En ChatGPT, pregunta «¿Qué acordamos sobre las fechas y por qué?». También funciona en el sentido inverso.
 
@@ -128,12 +128,45 @@ Si se necesitan paquetes de Ubuntu, revisa el plan y confirma en Windows. Vuelve
 
 ### Guías oficiales
 
-Las **skills** son guías que los agentes pueden consultar al trabajar. En **Integraciones → proveedor → Guías oficiales**, revisa el origen y la versión. Elige **Continuar** para instalar o actualizar la guía, u **Omitir** para decidir más tarde. La conexión sigue disponible y una misma instalación sirve para todos tus proyectos.
+Las **skills** son guías que publican los proveedores. Tú eliges cuáles instalar. ChatGPT y Codex CLI eligen la guía principal según la tarea. Pueden reutilizar lo leído o prescindir de guías, por ejemplo para resumir un texto.
 
-- **Instalación desde Luchtar.** Una guía por integración para Vercel, Netlify, Cloudflare (Wrangler), Supabase, Firebase, GitHub (Agentic Workflows), Infisical Agent, Google Cloud (Cloud Run), Resend y Android CLI desde ADB.
-- **Gestión del proveedor.** AWS Agent Toolkit gestiona las guías de AWS. Para Codex, Google Drive, Sentry y OCI, la consola indica dónde consultarlas. Google Play se configura [por separado](#pruebas-internas-en-google-play).
+1. En **Integraciones → proveedor → Guías oficiales**, marca una o varias con **Espacio** y pulsa **Enter**. Para Google Play, abre **Google Cloud CLI → Guías oficiales de Google Play**.
+2. Revisa el origen y la versión. Luchtar añade a la lista las **dependencias obligatorias** que te falten. **Continuar** confirma la lista completa. **Omitir** conserva tu conexión y las guías que ya tienes.
+3. Abre una sesión nueva en cualquiera de los dos agentes y describe la tarea. El agente puede leer la guía y todas sus dependencias en una sola consulta, sin repetir guías ni abrir enlaces opcionales.
 
-**La selección es automática.** Abre una sesión nueva y pide «Planifica una vista previa en Vercel sin publicar nada». Ambos agentes pueden elegir la guía instalada sin que tengas que nombrarla. Para resumir un texto, por ejemplo, pueden trabajar sin abrir ninguna. Instalar una guía no autoriza despliegues.
+**Prueba con Drive y Gmail.** En Google Drive, marca `recipe-email-drive-link`. Luchtar incluirá las guías de Workspace, Drive y Gmail que te falten. Confirma la selección y prueba esta petición en una sesión nueva.
+
+> Aplica PROJECT_OS.md. ¿Cómo comparto un archivo de Drive con permiso de lectura y envío el enlace por Gmail? Dame dos pasos e indica qué guías usaste. No consultes cuentas ni envíes nada.
+
+Puedes comprobarlo en la actividad de ChatGPT (`skill_context`) o de Codex (`luchtar skills recipe-email-drive-link`). Ambos reciben `gws-shared` una sola vez, seguida de `gws-drive`, `gws-gmail` y la receta. Instalar guías no conecta cuentas, no concede permisos ni instala herramientas como `gws`.
+
+<details>
+<summary>Consultar el catálogo de 306 guías por integración</summary>
+
+El catálogo reúne 16 integraciones. Para ver cuáles puede usar el agente en tu equipo, ejecuta `luchtar skills` en Ubuntu. Las guías se comparten entre tus proyectos.
+
+| Integración | Guías | Usos y fuentes |
+|---|---:|---|
+| Git y GitHub | 8 | Flujos de agentes, revisión y diagnóstico. Algunos ejemplos requieren `gh aw` · [GitHub](https://github.com/github/gh-aw) |
+| Codex | 2 | Objetivos y diseño de CLI. Consulta las nativas en `/skills` · [OpenAI](https://github.com/openai/skills) |
+| Infisical | 17 | Agente, API, sincronización y rotación · [Infisical](https://github.com/Infisical/ai-skills) |
+| Resend | 4 | CLI, bandeja y correo. El paquete general con scripts queda fuera · [Resend](https://github.com/resend/resend-skills) |
+| Google Drive | 11 | Archivos, cargas y recetas con Gmail y eventos de Workspace · [Google Workspace](https://github.com/googleworkspace/cli) |
+| Supabase | 2 | Plataforma y PostgreSQL · [Supabase](https://github.com/supabase/agent-skills) |
+| Vercel | 4 | Despliegue, CLI, diseño y redacción · [Vercel Labs](https://github.com/vercel-labs/agent-skills) |
+| Cloudflare | 23 | Workers, Wrangler y servicios. La guía general excede el límite de 64 documentos por guía · [Cloudflare](https://github.com/cloudflare/skills) |
+| Netlify | 16 | Despliegues, configuración, funciones y formularios · [Netlify](https://github.com/netlify/context-and-tools) |
+| Firebase | 13 | Hosting, autenticación, Firestore y diagnóstico. El nombre publicado de Data Connect difiere de su directorio · [Firebase](https://github.com/firebase/agent-skills) |
+| Sentry | 4 | CLI, alertas, OpenTelemetry y Cocoa. Los asistentes con scripts siguen en el complemento de Sentry · [CLI](https://github.com/getsentry/cli) y [Sentry for AI](https://github.com/getsentry/sentry-for-ai) |
+| AWS CLI v2 | 16 | Guías centrales de despliegue, datos, costes y otros servicios. Actualiza las de AWS Agent Toolkit desde ese gestor · [AWS](https://github.com/aws/agent-toolkit-for-aws) |
+| OCI CLI | 9 | Functions, OKE y bases de datos. Algunas requieren OCI API MCP · [Oracle](https://github.com/oracle/skills) |
+| Google Cloud CLI | 138 | Cloud Run, BigQuery, GKE y otros servicios de la sección Cloud · [Google Cloud](https://github.com/google/skills/tree/main/skills/cloud) |
+| Google Play | 2 | Facturación y Engage. La [distribución interna](#pruebas-internas-en-google-play) se gestiona aparte · [Android](https://github.com/android/skills/tree/main/play) |
+| ADB | 37 | Desarrollo, interfaz y pruebas. Android CLI es una herramienta aparte · [Android](https://github.com/android/skills) |
+
+Para actualizar, vuelve al mismo menú. Luchtar conserva las copias externas y las que hayas editado. Si una descarga falla, se omiten las guías que la necesitan y continúan las demás. Vuelve a marcar la principal para reintentar. Usa **PgUp** para ver detalles y **PgDn** para volver a las opciones.
+
+</details>
 
 ### Desplegar una web
 
@@ -163,7 +196,7 @@ Cerrar la consola mantiene el acceso autorizado. Mientras el Bridge siga activo 
 
 ## QA Android asistido
 
-**Tú usas la app o juegas.** Revisa si hay texto cortado, controles superpuestos o cambios inesperados en pantalla. Luchtar QA graba vídeo sin audio y registros sincronizados sin modificar la app instalada. El agente puede revisar ambos. Para una imagen puntual pide `observe`.
+**Tú usas la app o juegas.** Luchtar QA graba vídeo sin audio y sincroniza los registros de la app sin modificarla. Pide al agente que compare ambos para localizar texto cortado, controles superpuestos o cambios inesperados. Para una imagen puntual pide `observe`.
 
 ### Preparar un dispositivo
 
@@ -206,12 +239,12 @@ Si se interrumpe la actualización, abre `luchtar` y revisa el intento antes de 
 | PowerShell no reconoce el comando | Comprueba el registro y sigue en la misma consola. Si persiste, vuelve a iniciar sesión en Windows. Respeta la [política de ejecución](local-bridge/SECURITY.md#consola-de-administración). |
 | El túnel no responde | Revisa el espacio de trabajo, HTTPS y **Local Bridge → tu túnel → Verificar**. Comprueba `health` y que `methodology_context()` devuelva solo `PROJECT_OS.md` con la misma revisión y `complete=true`. |
 | Error 401 o 403 | Revisa el consentimiento, el usuario y la URL del recurso. Comprueba los permisos de Platform y el permiso Browser del túnel. |
-| Las guías no aparecen | Abre una sesión nueva. Revisa las guías disponibles con `luchtar skills`. En ChatGPT, actualiza el catálogo del complemento y comprueba que incluya `skill_context`. |
+| Falta una guía | Abre una sesión nueva y consulta `luchtar skills` en Ubuntu. Si falta una dependencia, está desactivada o exige una petición explícita, el agente no recibirá una guía incompleta. Revisa [Guías oficiales](#guías-oficiales) y las preferencias de Codex. En ChatGPT, comprueba que el complemento incluya `skill_context`. |
 | El monitor muestra datos antiguos | Pulsa **Actualizar**. Una lectura fallida no garantiza que la cola esté vacía. |
 | El teléfono no aparece | Revisa el cable y la autorización. Si ADB está detenido, ejecuta `adb.exe start-server` en Windows. **Desconectar dispositivo** elimina el registro. |
 | No se graba la app | Comprueba el paquete, el foco, la accesibilidad y la versión 1.3 del auxiliar. Respeta las ventanas protegidas. Consulta el historial antes de repetir. |
 
-Si necesitas [soporte](SUPPORT.md), informa de la versión y los pasos sin enviar credenciales, identificadores privados ni grabaciones. Sigue pendiente la validación física de una instalación limpia.
+Si necesitas [soporte](SUPPORT.md), informa de la versión y los pasos sin enviar credenciales, identificadores privados ni grabaciones. La instalación del auxiliar de Android en un teléfono que nunca lo haya tenido sigue pendiente de validación física.
 
 ### Sobre el proyecto
 

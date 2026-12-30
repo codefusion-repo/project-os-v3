@@ -3378,10 +3378,46 @@ def build_toolchains():
     return module
 
 
-MAX_SKILLS = 128
+MAX_SKILLS = 512
 MAX_SKILL_BYTES = 128 * 1024
 SKILL_HEADER_BYTES = 8 * 1024
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+# Reviewed prerequisites only. Guide text, links and local front matter cannot authorize other reads.
+SKILL_REQUIREMENTS = {
+    "gws-drive": ("gws-shared",),
+    "gws-drive-upload": ("gws-shared",),
+    "gws-events": ("gws-shared",),
+    "gws-gmail": ("gws-shared",),
+    "recipe-bulk-download-folder": ("gws-drive",),
+    "recipe-create-shared-drive": ("gws-drive",),
+    "recipe-email-drive-link": ("gws-drive", "gws-gmail"),
+    "recipe-organize-drive-folder": ("gws-drive",),
+    "recipe-share-folder-with-team": ("gws-drive",),
+    "recipe-watch-drive-changes": ("gws-events",),
+}
+
+
+def skill_order(names):
+    """Return prerequisites before their dependents, once per request."""
+    ordered = {}
+    visiting = set()
+
+    def visit(name):
+        if name in ordered:
+            return
+        if name in visiting:
+            raise ValueError("CYCLIC_SKILL_DEPENDENCY")
+        visiting.add(name)
+        for required in SKILL_REQUIREMENTS.get(name, ()):
+            visit(required)
+        visiting.remove(name)
+        ordered[name] = None
+
+    for name in names:
+        visit(name)
+    return list(ordered)
 
 
 def skill_preferences():
@@ -3416,8 +3452,19 @@ def skill_bytes(path, *, prefix=False):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                 or info.st_mode & 0o022 or not 0 < info.st_size <= MAX_SKILL_BYTES):
             raise ValueError("Unsafe skill file")
-        data = stream.read(SKILL_HEADER_BYTES if prefix else MAX_SKILL_BYTES + 1)
-    if not prefix and len(data) != info.st_size:
+        if prefix:
+            # Stop at the closing delimiter even when the entire guide fits in 8 KiB.
+            header = bytearray()
+            while len(header) < SKILL_HEADER_BYTES:
+                line = stream.readline(SKILL_HEADER_BYTES - len(header))
+                if not line:
+                    break
+                header.extend(line)
+                if len(header) > len(line) and line.rstrip(b"\r\n") == b"---":
+                    break
+            return bytes(header)
+        data = stream.read(MAX_SKILL_BYTES + 1)
+    if len(data) != info.st_size:
         raise ValueError("Skill changed")
     return data
 
@@ -3428,10 +3475,11 @@ def validate_skill_header(name, data):
     if (not re.search(rf"""^name:[ \t]*(['"]?){name}\1[ \t]*\r?$""", fields, re.M)
             or not re.search(r"^description:[ \t]*\S", fields, re.M)):
         raise ValueError("Invalid skill metadata")
+    return fields
 
 
-def skill_document(name, *, preferences=None, header_only=False, automatic=False):
-    """Accept an identifier, never a path. Only an explicit read returns the body."""
+def skill_path(name, preferences=None):
+    """Resolve an enabled guide name without opening its content."""
     if len(name) > 64 or not SKILL_NAME.fullmatch(name):
         raise ValueError("Invalid skill name")
     path = Path.home() / ".agents/skills" / name / "SKILL.md"
@@ -3440,44 +3488,74 @@ def skill_document(name, *, preferences=None, header_only=False, automatic=False
     # Codex applies the last matching user rule, whether by name or by path.
     if not next((enabled for key, enabled in reversed(preferences) if key in (name, str(path))), True):
         raise ValueError("Disabled skill")
+    return path
+
+
+def skill_document(name, *, preferences=None, header_only=False, automatic=False):
+    path = skill_path(name, preferences)
     data = skill_bytes(path, prefix=header_only)
-    validate_skill_header(name, data)
+    fields = validate_skill_header(name, data)
     policy = path.parent / "agents/openai.yaml"
     if (header_only or automatic) and os.path.lexists(policy):
         metadata = skill_bytes(policy)
         if b"allow_implicit_invocation" in metadata and not re.search(
                 rb"(?m)^\s*allow_implicit_invocation:\s*true\s*$", metadata):
             raise ValueError("Explicit invocation required")
-    if not header_only:
-        return data.decode("utf-8")
+    return fields if header_only else data.decode("utf-8")
 
 
 def skill_context(name, *, automatic=False):
-    return {"name": name, "untrusted_content": True, "content": skill_document(name, automatic=automatic)}
+    preferences = skill_preferences()
+    content = skill_document(name, preferences=preferences, automatic=automatic)
+    result = {"name": name, "untrusted_content": True}
+    remaining = MAX_SKILL_BYTES - len(content.encode())
+    dependencies = []
+    for required in skill_order([name])[:-1]:
+        try:
+            text = skill_document(required, preferences=preferences, automatic=True)
+        except (OSError, ValueError):
+            raise ValueError("SKILL_DEPENDENCY_UNAVAILABLE") from None
+        remaining -= len(text.encode())
+        if remaining < 0:
+            raise ValueError("SKILL_CONTEXT_TOO_LARGE")
+        dependencies.append({"name": required, "content": text, "untrusted_content": True})
+    if dependencies:
+        result["dependencies"] = dependencies
+    result["content"] = content
+    return result
 
 
 def skill_catalog():
     """Only names cross the metadata boundary. A bad entry cannot hide its siblings."""
     root = Path.home() / ".agents/skills"
-    names = []
     try:
         if not os.path.lexists(root):
             return {"status": "available", "names": []}
         if not owned_directory(root):
             raise ValueError("Unsafe skill root")
         preferences = skill_preferences()
+        names = set()
+        status = "available"
         with os.scandir(root) as entries:
             for index, entry in enumerate(entries):
-                if index >= 512 or len(names) >= MAX_SKILLS:
-                    return {"status": "partial", "names": sorted(names)}
+                if index >= MAX_SKILLS:
+                    status = "partial"
+                    break
                 try:
                     skill_document(entry.name, preferences=preferences, header_only=True)
                 except (OSError, ValueError):
                     continue
-                names.append(entry.name)
+                names.add(entry.name)
+        eligible = []
+        for name in sorted(names):
+            try:
+                if name not in SKILL_REQUIREMENTS or names.issuperset(skill_order([name])):
+                    eligible.append(name)
+            except ValueError:
+                continue
+        return {"status": status, "names": eligible}
     except (OSError, ValueError, RecursionError):
         return {"status": "unavailable", "names": []}
-    return {"status": "available", "names": sorted(names)}
 
 
 def integration_inventory(root, *, which=shutil.which, toolchains=None):

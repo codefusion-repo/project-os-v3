@@ -100,6 +100,8 @@ def load_tool(name, *, relative=None):
             raise ValueError('La fuente operativa no coincide con la revisión instalada.')
     module = ModuleType(name)
     module.__file__ = str(path)
+    if name == "provider_skills":
+        module.GUIDES = load_tool("official_skills").GUIDES
     if name == "provider_setup":
         # Keep the verified policy for the session, as distribution.load_blob does.
         module.policy = load_tool("distribution", relative="local-bridge/src/project_os_bridge/distribution.py")
@@ -956,8 +958,13 @@ def show_skills(provider, args):
         return 2
     try:
         result = provider.skill_context(args[0]) if args else provider.skill_catalog()
-    except (OSError, ValueError, RecursionError):
-        print("Skill no disponible. Consulta luchtar skills.", file=sys.stderr)
+    except (OSError, ValueError, RecursionError) as exc:
+        errors = {
+            "SKILL_DEPENDENCY_UNAVAILABLE": "Falta una guía obligatoria o está desactivada. Revisa Guías oficiales.",
+            "CYCLIC_SKILL_DEPENDENCY": "Hay un ciclo entre los requisitos de la guía.",
+            "SKILL_CONTEXT_TOO_LARGE": "Las guías superan el límite conjunto de lectura.",
+        }
+        print(errors.get(str(exc), "Skill no disponible. Consulta luchtar skills."), file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False))
     return 0
