@@ -5817,6 +5817,38 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
     return True
 
 
+def firebase_only(directory):
+    # Firebase replaces its JSON atomically. Its parent can also contain other clients' sessions.
+    try:
+        return (private_provider_file(directory / "firebase-tools.json")
+                and all(path.name == "firebase-tools.json" or
+                        (path.match("update-notifier-*.json") and private_provider_file(path))
+                        for path in directory.iterdir()))
+    except OSError:
+        return False
+
+
+def codex_provider_roots():
+    """Limit interactive writes to existing, protected native client directories."""
+    config = Path.home() / ".config"
+    clients = {"gcloud": "gcloud"}
+    if Path(os.environ.get("XDG_CONFIG_HOME") or config) == config:
+        clients.update(netlify="netlify", configstore="firebase")
+        if not os.environ.get("SENTRY_CONFIG_DIR"):
+            clients["sentry"] = "sentry"
+    roots = []
+    for name, tool in clients.items():
+        directory = config / name
+        if not shutil.which(tool) or not owned_directory(directory, private=True):
+            continue
+        if any(os.path.lexists(parent / ".git") for parent in (directory, *directory.parents)):
+            continue
+        if tool == "firebase" and not firebase_only(directory):
+            continue
+        roots.append(str(directory))
+    return roots
+
+
 def prepare_codex(ui, run):
     import tomllib
 

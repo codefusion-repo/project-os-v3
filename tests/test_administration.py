@@ -2658,6 +2658,8 @@ class OpenCodex(unittest.TestCase):
         delegated = (b'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
                      b'[sandbox_workspace_write]\nnetwork_access = false\n')
         profile.write_bytes(delegated)
+        gcloud = self.home / ".config/gcloud"
+        gcloud.mkdir(mode=0o700, parents=True)
         env = {"CODEX_HOME": str(profile.parent), "LUCHTAR_CONSOLE": "1", "OPENAI_API_KEY": "ignored"}
         with patch.dict(os.environ, env), \
                 patch.object(setup, "use_service_environment"), patch.object(setup, "activate_native_paths"), \
@@ -2669,7 +2671,8 @@ class OpenCodex(unittest.TestCase):
         self.assertEqual(args, (["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
                                  "-c", 'approvals_reviewer="user"',
                                  "-c", "sandbox_workspace_write.network_access=true",
-                                 "-c", "developer_instructions=" + json.dumps(self.adapter, ensure_ascii=False)],))
+                                 "-c", "developer_instructions=" + json.dumps(self.adapter, ensure_ascii=False),
+                                 "-c", "sandbox_workspace_write.writable_roots=" + json.dumps([str(gcloud)])],))
         self.document.assert_called_once_with(self.admin.root, "a" * 40, "adapters/terminal-agent.md", isolated=True)
         self.assertFalse((self.home / "MiProyecto" / "AGENTS.md").exists())
         self.assertEqual(kwargs["env"]["CODEX_HOME"], str(profile.parent))
@@ -2679,6 +2682,41 @@ class OpenCodex(unittest.TestCase):
         self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
         self.assertNotIn("LUCHTAR_CONSOLE", kwargs["env"])
         self.assertEqual(self.ui.menu.call_args.kwargs["focus"], "codex")
+
+    def test_interactive_roots_are_limited_to_private_provider_directories(self):
+        config = self.home / ".config"
+        names = ("gcloud", "netlify", "sentry", "configstore")
+        for name in (*names, "gh", "project-os"):
+            (config / name).mkdir(parents=True, mode=0o700)
+        for name in ("firebase-tools.json", "update-notifier-other.json"):
+            (config / "configstore" / name).touch(mode=0o600)
+        self.ui.menu.return_value = "start"
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(config), SENTRY_CONFIG_DIR=""):
+            self.admin.open_codex()
+            command = self.launch.call_args.args[0]
+            roots, = [arg.partition("=")[2] for arg in command if arg.startswith("sandbox_workspace_write.writable_roots=")]
+            self.assertCountEqual(json.loads(roots), [str(config / name) for name in names])
+            self.assertIn("workspace-write", command)
+            self.assertIn("on-request", command)
+            self.assertIn("Firebase", str(self.ui.menu.call_args.kwargs["descriptions"]))
+            (config / "configstore" / "unrelated.json").touch(mode=0o600)
+            (config / "sentry").chmod(0o777)
+            (config / "netlify").rmdir()
+            (config / "netlify").symlink_to(config / "gh")
+            (config / "gcloud" / ".git").mkdir()
+            self.admin.open_codex()
+            self.assertFalse(any("writable_roots" in arg for arg in self.launch.call_args.args[0]))
+
+    def test_no_provider_roots_for_missing_clients_or_redirected_configuration(self):
+        config = self.home / ".config"
+        for name in ("sentry", "netlify", "configstore"):
+            (config / name).mkdir(parents=True, mode=0o700)
+        (config / "configstore/firebase-tools.json").touch(mode=0o600)
+        with patch.object(setup.shutil, "which", return_value=None):
+            self.assertFalse(setup.codex_provider_roots())
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / "alternative")):
+            self.assertFalse(setup.codex_provider_roots())
+        self.assertFalse((self.home / "alternative").exists())
 
     def test_unverified_or_empty_adapter_never_starts_a_bare_session(self):
         self.ui.menu.return_value = "start"

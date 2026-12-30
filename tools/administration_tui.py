@@ -592,6 +592,7 @@ class Administration:
             ("start", "Abrir ~/MiProyecto — Crear la carpeta si falta"),
             ("manual", "Elegir otra carpeta de Ubuntu"), ("back", "Volver")],
             descriptions=["Elige una carpeta de confianza. Codex podrá editar el proyecto y conectarse a internet.",
+                          "También podrá actualizar la configuración local de Google Cloud, Firebase, Netlify y Sentry.",
                           "Si necesitas iniciar sesión, sigue los pasos de Codex. Al salir volverás al menú."])
         if choice in (None, "back"):
             return None
@@ -636,6 +637,9 @@ class Administration:
                    "-c", 'approvals_reviewer="user"',
                    "-c", "sandbox_workspace_write.network_access=true",
                    "-c", "developer_instructions=" + json.dumps(adapter, ensure_ascii=False)]
+        roots = tools.codex_provider_roots()
+        if roots:
+            command.extend(["-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots, ensure_ascii=False)])
         env = tools.native_environment(command)
         env.pop("LUCHTAR_CONSOLE", None)
         try:
