@@ -67,6 +67,16 @@ class Structure(unittest.TestCase):
         self.assertNotIn("](docs/PRODUCT.md", guide)
         self.assertNotIn("](local-bridge/README.md", guide)
 
+    def test_first_task_matches_terminal_menus(self):
+        guide = (ROOT / "README.md").read_text()
+        first = guide.split("## Primera tarea\n", 1)[1].split("\n## ", 1)[0]
+        local, remote = first.split("### Probar un Job desde ChatGPT")
+        self.assertIn("SDKs y herramientas de build", local)
+        self.assertIn("Integraciones → Herramientas de compilación", local)
+        self.assertIn("Ver historial", remote)
+        self.assertIn("**stdout**", remote)
+        self.assertIn("**Resultado y eventos**", remote)
+
     def test_relative_markdown_links(self):
         for path in ROOT.rglob('*.md'):
             if '.git' in path.parts or '.project-os' in path.parts:
