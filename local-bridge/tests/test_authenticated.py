@@ -1093,7 +1093,7 @@ class AuthTests(unittest.TestCase):
 
         first = dict(request_key="mcp-1", expected_version=0, topic="handoff", kind="handoff",
                      summary="Artifact registered", next_step="Verify the digest")
-        from contextlib import chdir, nullcontext
+        from contextlib import chdir
         from types import SimpleNamespace
 
         def assign(operation):
@@ -1103,9 +1103,7 @@ class AuthTests(unittest.TestCase):
                 terminal.readline.return_value = "Store\n"
             else:
                 terminal.readline.side_effect = AssertionError("Saving must not prompt for the name again")
-            maintenance = Mock()
-            maintenance.locked.return_value = nullcontext()
-            maintenance.current.return_value = None
+            maintenance = admin.Maintenance(self.root, self.root)
             with chdir(checkout), patch("sys.stdin", terminal), patch("sys.stderr", terminal), patch.dict(os.environ):
                 os.environ.pop("PROJECT_OS_JOB_EVIDENCE", None)
                 args = SimpleNamespace(operation=operation, name="Store", paths=[checkout, backend])
