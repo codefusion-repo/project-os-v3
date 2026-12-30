@@ -34,11 +34,15 @@ class Structure(unittest.TestCase):
     def test_methodology_is_self_contained(self):
         shared = (ROOT / 'PROJECT_OS.md').read_text()
         self.assertNotRegex(shared, r'\]\([^)]*\.md\b')
+        self.assertIn('operational_diagnostics(section="integrations")', shared)
+        self.assertIn('luchtar skills', shared)
         for name in ('browser-chat', 'terminal-agent'):
             entry = (ROOT / 'adapters' / (name + '.md')).read_text()
             self.assertIn('PROJECT_OS.md', entry)
             self.assertIn('methodology_context()', entry)
             self.assertNotRegex(entry, r'(workflows|skills|templates)/')
+            self.assertNotIn('luchtar skills', entry)
+            self.assertNotIn('operational_diagnostics(section="integrations")', entry)
 
     def test_terminal_entrypoint_copies_adapter_and_preserves_project_notes(self):
         terminal = (ROOT / 'adapters/terminal-agent.md').read_text()

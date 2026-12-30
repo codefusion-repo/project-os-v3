@@ -950,6 +950,20 @@ def memory_command(*args, expected_local=None):
     return [*command, "--root", str(instance), "memory", *args]
 
 
+def show_skills(provider, args):
+    if len(args) > 1:
+        print("Uso: luchtar skills [NOMBRE]", file=sys.stderr)
+        return 2
+    try:
+        result = ({"name": args[0], "untrusted_content": True, "content": provider.skill_document(args[0])}
+                  if args else provider.skill_catalog())
+    except (OSError, ValueError, RecursionError):
+        print("Skill no disponible. Consulta luchtar skills.", file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv in (["--adb-guard", "add"], ["--adb-guard", "remove"]):
@@ -968,13 +982,15 @@ def main(argv=None):
             print(str(exc), file=sys.stderr)
             return 2
     if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "supabase", "vercel", "sentry", "netlify", "cloudflare",
-                            "infisical", "integrations", "github", "drive", "resend"):
+                            "infisical", "integrations", "skills", "github", "drive", "resend"):
         revision = project_local.managed_revision(ROOT, clean=True)
         if not revision:
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
             return 2
         # Explicit execution of a native provider CLI, independent of prompt generation.
         provider = load_tool("provider_setup")
+        if argv[0] == "skills":
+            return show_skills(provider, argv[1:])
         provider.activate_native_paths(ROOT)
         if argv[0] in ("drive", "resend"):
             module = "drive_delivery" if argv[0] == "drive" else "resend"
@@ -1043,7 +1059,7 @@ def main(argv=None):
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='preparar un prototipo con implement')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
-    parser.epilog = (f'Inventario: {prog} integrations. '
+    parser.epilog = (f'Inventario: {prog} integrations. Guías: {prog} skills [NOMBRE]. '
                      f'AWS: {prog} aws --profile NOMBRE --verify. '
                      f'OCI: {prog} oci --profile NOMBRE --verify [--compartment-id OCID]. '
                      f'Infisical: {prog} infisical --accounts | --verify user | [--account NOMBRE] --verify machine '

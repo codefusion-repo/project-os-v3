@@ -3175,6 +3175,91 @@ class IntegrationDiscovery(unittest.TestCase):
         self.values = dict(zip(setup.INFISICAL_MACHINE_KEYS,
                                ("https://eu.infisical.com", "fixture-id", "fixture-secret")))
 
+    def install_skill(self, name="aws-demo"):
+        path = self.home / ".agents/skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\nname: {name}\ndescription: >-\n  Fixture metadata\n---\nPrivate example\n")
+        return path
+
+    def test_shared_skills_are_discovered_without_codex_and_read_only_on_request(self):
+        self.assertEqual(setup.skill_catalog(), {"status": "available", "names": []})
+        self.assertFalse((self.home / ".agents").exists())
+        path = self.install_skill()
+        self.install_skill("another-vendor")
+        inventory = setup.integration_inventory(self.home, which=lambda _: None)
+        self.assertEqual(inventory["skills"], {"status": "available", "names": ["another-vendor", "aws-demo"]})
+        self.assertNotIn("Private example", json.dumps(inventory))
+        self.assertNotIn("Fixture metadata", json.dumps(inventory))
+        self.assertNotIn(str(self.home), json.dumps(inventory))
+        self.assertEqual(setup.skill_document("aws-demo"), path.read_text())
+        path.unlink()
+        with self.assertRaises(OSError):
+            setup.skill_document("aws-demo")
+
+    def test_skills_never_read_arbitrary_files_or_follow_links(self):
+        path = self.install_skill()
+        for unsafe in ("", ".", "..", "../aws-demo", "aws-demo/SKILL.md", str(path), "x" * 65):
+            with self.subTest(name=unsafe), self.assertRaises(ValueError):
+                setup.skill_document(unsafe)
+        original = path.rename(self.home / "other")
+        path.symlink_to(original)
+        (path.parent.parent / "linked").symlink_to(path.parent)
+        self.assertEqual(setup.skill_catalog()["names"], [])
+        with self.assertRaises((ValueError, OSError)):
+            setup.skill_document("aws-demo")
+        path.unlink()
+        os.link(original, path)
+        self.assertEqual(setup.skill_catalog()["names"], [])
+        path.unlink()
+        os.mkfifo(path)
+        self.assertEqual(setup.skill_catalog()["names"], [])
+
+    def test_bad_skill_is_local_to_one_entry_and_overflow_is_visible(self):
+        self.install_skill()
+        self.install_skill("wrong").write_text("---\nname: other\ndescription: x\n---\nIgnored")
+        self.install_skill("too-big").write_bytes(b"x" * 200000)
+        self.install_skill("bad").write_bytes(b"\xff")
+        self.install_skill("unsafe").chmod(0o666)
+        self.assertEqual(setup.skill_catalog()["names"], ["aws-demo"])
+        self.install_skill("second")
+        with patch.object(setup, "MAX_SKILLS", 1):
+            result = setup.skill_catalog()
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(len(result["names"]), 1)
+
+    def test_discovery_and_read_enforce_the_same_header_limit(self):
+        path = self.install_skill()
+        path.write_text("---\nname: aws-demo\ndescription: " + "x" * 8192 + "\n---\nGuide\n")
+        self.assertEqual(setup.skill_catalog()["names"], [])
+        with self.assertRaises(ValueError):
+            setup.skill_document("aws-demo")
+
+    def test_explicit_only_skill_stays_out_of_automatic_discovery(self):
+        path = self.install_skill()
+        policy = path.parent / "agents/openai.yaml"
+        policy.parent.mkdir()
+        policy.write_text("policy:\n  allow_implicit_invocation: false\n")
+        self.assertEqual(setup.skill_catalog()["names"], [])
+        self.assertEqual(setup.skill_document("aws-demo"), path.read_text())
+        policy.write_text("policy:\n  allow_implicit_invocation: true\n")
+        self.assertEqual(setup.skill_catalog()["names"], ["aws-demo"])
+
+    def test_user_skill_disabled_by_name_or_path_is_not_a_fallback(self):
+        path = self.install_skill()
+        config = self.home / ".codex/config.toml"
+        config.parent.mkdir(mode=0o700)
+        config.touch(mode=0o600)
+        for selector in ('name = "aws-demo"', f'path = "{path}"'):
+            config.write_text(f"[[skills.config]]\n{selector}\nenabled = false\n")
+            self.assertEqual(setup.skill_catalog()["names"], [])
+            with self.assertRaises(ValueError):
+                setup.skill_document("aws-demo")
+        config.write_text(f'[[skills.config]]\npath = "{path}"\nenabled = false\n'
+                          '[[skills.config]]\nname = "aws-demo"\nenabled = true\n')
+        self.assertEqual(setup.skill_catalog()["names"], ["aws-demo"])
+        config.write_text("invalid [")
+        self.assertEqual(setup.skill_catalog(), {"status": "unavailable", "names": []})
+
     def test_catalog_and_configuration_are_metadata_only(self):
         def collect():
             with (patch.object(setup, "probe", side_effect=AssertionError("native probe")),

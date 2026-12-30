@@ -296,12 +296,17 @@ class DiagnosticsTests(unittest.TestCase):
             identity = run_path(str(coordinator))["identity"](runtime)
             tx.write_text(json.dumps({"format": 1, "phase": "restored", "root": str(self.root),
                 "path": str(runtime), "sha": head, "prior": {"reviewed": source_receipt, "identity": identity}}))
+            guide = home / ".agents/skills/demo/SKILL.md"
+            guide.parent.mkdir(parents=True)
+            guide.write_text("---\nname: demo\ndescription: Example\n---\nPrivate instructions\n")
             with patch.object(sys, "dont_write_bytecode", False):
                 data = self.diagnostics.collect("integrations")
             self.assertFalse(list((kit / "tools").rglob("*.pyc")))
             self.assertEqual(data["status"], "observed")
             self.assertIn("Infisical", data["data"]["integrations"])
             self.assertIn("android", data["data"]["toolchains"])
+            self.assertEqual(data["data"]["skills"], {"status": "available", "names": ["demo"]})
+            self.assertNotIn("Private instructions", json.dumps(data))
             self.assertNotIn(str(home), json.dumps(data))
             interpreter.unlink()
             interpreter.symlink_to("/usr/bin/true")
