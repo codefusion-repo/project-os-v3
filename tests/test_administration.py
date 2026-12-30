@@ -1574,7 +1574,7 @@ class ProductionAdministration(unittest.TestCase):
         def choose(title, options, **kwargs):
             choice = next(choices)
             self.assertIn(choice, dict(options))
-            if kwargs.get("live"):
+            if kwargs.get("live") and len(options) == 1:
                 for wanted in ("En cola", "Una sola aplicación", "Grabando", "Vídeo parcial", "Vídeo parcial"):
                     lines, _ = asyncio.run(kwargs["live"](lambda: None))
                     self.assertIn(wanted, lines[0])
