@@ -30,13 +30,32 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 [Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define el descubrimiento automático para ambos agentes. Tras actualizar Luchtar, basta con iniciar una sesión nueva en los proyectos que ya consultan la metodología central. No hace falta editar `AGENTS.md` ni las instrucciones privadas de ChatGPT.
 
-La TUI ofrece guías de Vercel, Netlify, Cloudflare, Supabase, Firebase, GitHub (Agentic Workflows), Infisical Agent, Google Cloud (Cloud Run), Resend CLI y Android CLI desde ADB. Las guías de CLI pueden requerir herramientas adicionales. Instalarlas no concede acceso al proveedor ni permiso para publicar.
+En la [selección de guías](../README.md#configurar-herramientas), cada descarga se verifica por separado. Si una falla, el resto continúa y puedes volver a marcar solo la que falló. **PgUp** muestra los detalles y **PgDn** vuelve a las opciones.
 
-Cada versión de Luchtar fija en [el catálogo de fuentes](../tools/provider_skills.py) el repositorio oficial, la revisión, los documentos Markdown y su huella conjunta. Consultar la oferta es local. Tras la confirmación se verifica la descarga antes de sustituir la carpeta completa. Se conserva cualquier instalación externa o modificada. Una nueva versión revisada se ofrece al actualizar Luchtar y volver a la integración.
+El [catálogo de esta revisión](../tools/official_skills.py) enumera los nombres, el propósito, la revisión de origen y la huella de los documentos admitidos. La tabla cuenta **guías ofrecidas**. Para ver las **instaladas** y disponibles en tu entorno, ejecuta `luchtar skills`. Para **comprobar el uso real**, pide una tarea en una sesión nueva y revisa qué guía abrió el agente en la actividad de herramientas.
 
-AWS Agent Toolkit conserva la gestión de sus guías. Para Codex, Google Drive, Sentry y OCI se indica la vía del proveedor. Google Play se gestiona por separado y no se instala una guía de publicación. Las herramientas de compilación mantienen su propio menú.
+| Integración | Fuente y guías ofrecidas | Alcance y dependencias |
+|---|---|---|
+| Git y GitHub | [GitHub](https://github.com/github/gh-aw) · 8 | Flujos de agentes, revisión y diagnóstico. Algunos ejemplos requieren gh aw. |
+| Codex | [OpenAI](https://github.com/openai/skills) · 2 | Objetivos y diseño de CLI. Consulta las nativas en `/skills`. |
+| Infisical | [Infisical](https://github.com/Infisical/ai-skills) · 17 | Agente, API, sincronización y rotación. |
+| Resend | [Resend](https://github.com/resend/resend-skills) · 4 | CLI, bandeja y correo. El paquete general incluye un script. |
+| Google Drive | [Google Workspace](https://github.com/googleworkspace/cli) · 1 | `gws-shared` orienta sobre el comando `gws`. Las guías de Drive y sus recetas exigen leer otras guías. Usa el gestor de Workspace para el conjunto completo. |
+| Supabase | [Supabase](https://github.com/supabase/agent-skills) · 2 | Plataforma y PostgreSQL. |
+| Vercel | [Vercel Labs](https://github.com/vercel-labs/agent-skills) · 4 | Despliegue, CLI, diseño y redacción. |
+| Cloudflare | [Cloudflare](https://github.com/cloudflare/skills) · 23 | Workers, Wrangler y servicios. La guía general supera el límite de documentos. |
+| Netlify | [Netlify](https://github.com/netlify/context-and-tools) · 16 | Despliegues, configuración, funciones y formularios. |
+| Firebase | [Firebase](https://github.com/firebase/agent-skills) · 13 | Hosting, autenticación, Firestore y diagnóstico. El nombre publicado de Data Connect difiere de su directorio. |
+| Sentry | [CLI](https://github.com/getsentry/cli) y [Sentry for AI](https://github.com/getsentry/sentry-for-ai) · 4 | CLI, alertas, OpenTelemetry y Cocoa. Los asistentes con scripts siguen en el complemento de Sentry. |
+| AWS CLI v2 | [AWS](https://github.com/aws/agent-toolkit-for-aws) · 16 | Guías centrales de despliegue, datos, costes y otros servicios. Las instaladas por AWS Agent Toolkit se actualizan allí. |
+| OCI CLI | [Oracle](https://github.com/oracle/skills) · 9 | Functions, OKE y bases de datos. Algunas requieren OCI API MCP. |
+| Google Cloud CLI | [Google Cloud](https://github.com/google/skills/tree/main/skills/cloud) · 138 | Cloud Run, BigQuery, GKE y otros servicios de la sección Cloud. |
+| Google Play | [Android](https://github.com/android/skills/tree/main/play) · 2 | En **Google Cloud CLI → Guías oficiales de Google Play**. Facturación y Engage. La publicación se gestiona aparte. |
+| ADB | [Android](https://github.com/android/skills) · 37 | Desarrollo, interfaz y pruebas. Android CLI es una herramienta aparte. |
 
-- `luchtar skills`, el campo `skills` de `luchtar integrations` y `data.skills` de `operational_diagnostics(section="integrations")` comparten el mismo inventario. Solo se devuelven nombres y estado. `partial` indica que se alcanzó el límite de 128 nombres o 512 entradas examinadas. `unavailable` indica que el directorio o las preferencias no se pudieron verificar.
+Luchtar comprueba los documentos Markdown de cada selección antes de instalar o actualizar. Admite hasta 64 documentos por guía. Las copias externas o modificadas se conservan. Cuando se desconoce una versión externa, se indica en la TUI. La instalación de guías no añade herramientas, no activa hooks ni concede permisos. Local Bridge es el canal de acceso de ChatGPT. Los SDK se administran en Herramientas de compilación.
+
+- `luchtar skills`, el campo `skills` de `luchtar integrations` y `data.skills` de `operational_diagnostics(section="integrations")` comparten el mismo inventario. Solo se devuelven nombres y estado. `partial` indica que se alcanzó el límite de 512 entradas examinadas. La consulta por nombre exacto sigue disponible. `unavailable` indica que el directorio o las preferencias no se pudieron verificar.
 - `skill_context(name="NOMBRE")` en Browser Chat y `luchtar skills NOMBRE` en terminal devuelven una sola guía con `untrusted_content`. La consulta del Bridge requiere acceso activo y solo admite guías habilitadas para selección automática. Si el complemento aún no la muestra, actualiza su catálogo de herramientas. Descubrir una guía nunca instala paquetes, activa hooks ni ejecuta su código.
 - Se examina únicamente `~/.agents/skills/NOMBRE/SKILL.md` en Ubuntu. Se admiten archivos regulares del usuario de hasta 128 KiB, sin enlaces ni escritura de terceros. La cabecera en los primeros 8 KiB debe declarar `name` igual al directorio (hasta 64 letras minúsculas ASCII, dígitos y guiones entre palabras) y `description`. El inventario respeta las exclusiones de usuario por nombre o ruta de Codex y omite las guías que requieren invocación explícita. Los complementos y las guías de cada repositorio conservan su mecanismo nativo.
 

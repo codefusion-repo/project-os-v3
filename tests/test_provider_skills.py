@@ -24,11 +24,13 @@ class ProviderSkills(unittest.TestCase):
         self.enterContext(patch.object(Path, "home", return_value=home))
         self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}))
         self.files = {"SKILL.md": document("deploy-to-vercel", "preview-only"), "references/example.md": b"notes"}
-        self.guide = skills.GUIDES["Vercel"]._replace(
+        self.guide = next(g for g in skills.GUIDES["Vercel"] if g.name == "deploy-to-vercel")._replace(
             digest=skills.fingerprint(self.files), references="references/example.md")
-        self.enterContext(patch.dict(skills.GUIDES, Vercel=self.guide))
+        self.catalog = skills.GUIDES.copy()
+        self.enterContext(patch.dict(skills.GUIDES, Vercel=(self.guide,)))
         self.ui = Mock()
         self.ui.confirm.return_value = True
+        self.ui.menu.return_value = [self.guide.name]
         self.connect = self.enterContext(patch.object(skills.http.client, "HTTPSConnection"))
         self.client = self.connect.return_value
         self.client.getresponse.side_effect = self.response
@@ -45,7 +47,8 @@ class ProviderSkills(unittest.TestCase):
 
     def test_connection_can_skip_resume_and_reopen_without_download_or_login(self):
         admin = tui.Administration(selector, tools, ui=self.ui)
-        self.ui.menu.side_effect = ["add", "skills", "back", "skills", "skills", "back"]
+        self.ui.menu.side_effect = ["add", "skills", [self.guide.name], "back",
+                                    "skills", [self.guide.name], "skills", "back"]
         self.ui.confirm.side_effect = [False, True]
         with (patch.object(admin, "load_tool", return_value=skills),
               patch.object(tools, "native_detect", return_value="Instalado"),
@@ -75,8 +78,9 @@ class ProviderSkills(unittest.TestCase):
         self.assertEqual(tools.skill_document(self.guide.name), self.files["SKILL.md"].decode())
         self.assertEqual(aws.read_bytes(), original)
         with patch.object(tools, "probe", return_value=(0, '{"skills":[{"name":"aws-deployment"}]}')):
-            skills.manage("AWS CLI v2", tools, self.ui)
-        self.assertIn("1 guía", str(self.ui.show.call_args))
+            notes, pending = skills.choices("AWS CLI v2", tools)
+        self.assertNotIn("aws-deployment", pending)
+        self.assertIn("aws-deployment", str(notes))
 
     def test_external_or_modified_installation_is_preserved(self):
         self.guide.target.mkdir(parents=True)
@@ -99,7 +103,7 @@ class ProviderSkills(unittest.TestCase):
         before = old.read_bytes()
         self.files["SKILL.md"] = document(self.guide.name, "updated")
         release = self.guide._replace(revision="b"*40, digest=skills.fingerprint(self.files))
-        skills.GUIDES["Vercel"] = release
+        skills.GUIDES["Vercel"] = (release,)
         self.ui.confirm.return_value = False
         self.manage()
         self.assertEqual(self.connect.call_count, 1)
@@ -153,8 +157,121 @@ class ProviderSkills(unittest.TestCase):
             skills.install(release, self.guide.revision, tools)
         self.assertEqual(file.read_bytes(), b"local changes")
 
+    def test_keyboard_selects_two_and_confirms_once_in_the_real_terminal_menu(self):
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        ui = tui.Terminal()
+        selected = []
+        keys = iter([" \x1b[B \r", "\x1b[6~\x1b[B\r"])
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            def menu(*args, **kwargs):
+                pipe.send_text(next(keys))
+                return tui.Terminal.menu(ui, *args, **kwargs)
+
+            ui.menu = menu
+            ui.progress = ui.clear = ui.show = Mock()
+            with patch.object(skills, "install", side_effect=lambda g, *_: selected.append(g.name)):
+                skills.manage("Google Play", tools, ui)
+        self.assertEqual(selected, ["engage-sdk-integration", "play-billing-library-version-upgrade"])
+
     def test_unknown_provider_cannot_trigger_a_download(self):
         skills.manage("Unknown", tools, self.ui)
         self.ui.confirm.assert_not_called()
         self.connect.assert_not_called()
         self.ui.show.assert_called_once()
+
+    def test_offers_track_the_inventory_and_distinguish_play(self):
+        inventory = tools.integration_inventory(Path.home())["integrations"]
+        self.assertEqual(set(inventory) - {"Local Bridge"}, set(self.catalog))
+        offers = [g for group in self.catalog.values() for g in group]
+        self.assertEqual(len(offers), len({g.name for g in offers}))
+        self.assertLessEqual(len(offers), tools.MAX_SKILLS)
+        for guide in offers:
+            self.assertTrue(guide.purpose)
+            self.assertRegex(guide.revision, "^[a-f0-9]{40}$")
+            self.assertRegex(guide.digest, "^[a-f0-9]{64}$")
+            self.assertLessEqual(len(guide.name), 64)
+            self.assertIsNotNone(tools.SKILL_NAME.fullmatch(guide.name))
+            self.assertLess(len(guide.references.split()), 64)
+        admin = tui.Administration(selector, tools, ui=self.ui)
+        self.ui.menu.side_effect = ["play-skills", [], "back"]
+        with patch.object(admin, "load_tool", return_value=skills):
+            self.assertEqual(admin.provider_menu("Google Cloud CLI", [], []), "back")
+        self.assertIn("Guías oficiales de Google Play", str(self.ui.menu.call_args_list[0]))
+        self.assertIn("play-billing-library-version-upgrade", str(self.ui.menu.call_args_list[1]))
+        self.ui.confirm.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_one_consent_partial_failure_retry_and_no_unselected_download(self):
+        other = self.guide._replace(folder="skills/preview", purpose="Otra tarea")
+        skip = other._replace(folder="skills/skip")
+        docs = {"SKILL.md": document(other.name, "other-only")}
+        other = other._replace(digest=skills.fingerprint(docs), references="")
+        skills.GUIDES["Vercel"] = self.guide, other, skip
+        self.ui.menu.return_value = [other.name, self.guide.name]
+        with patch.object(skills, "download", side_effect=[OSError(), self.files]) as get:
+            self.manage()
+        self.assertEqual([c.args[0] for c in get.call_args_list], [other, self.guide])
+        self.ui.confirm.assert_called_once()
+        self.assertNotIn(skip.name, str(self.ui.confirm.call_args))
+        self.assertIn("× preview", str(self.ui.show.call_args))
+        self.assertFalse(other.target.exists())
+        self.ui.menu.return_value = [other.name]
+        with patch.object(skills, "download", return_value=docs) as get:
+            self.manage()
+            get.assert_called_once_with(other, tools)
+        self.assertEqual(tools.skill_context(other.name, automatic=True)["content"], docs["SKILL.md"].decode())
+        for guide, files in [(self.guide, self.files), (other, docs)]:
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(selector.show_skills(tools, [guide.name]), 0)
+            self.assertEqual(json.loads(output.getvalue())["content"], files["SKILL.md"].decode())
+        self.assertFalse(skip.target.exists())
+        with self.assertRaises(ValueError):
+            tools.skill_context("pre", automatic=True)
+
+    def test_escape_empty_selection_duplicate_name_and_native_codex_never_write(self):
+        for choice in (None, []):
+            self.ui.menu.return_value = choice
+            self.manage()
+        with patch.dict(skills.GUIDES, Extra=(self.guide._replace(repo="other/owner"),)):
+            self.manage()
+            self.assertIn("ambiguo", str(self.ui.show.call_args))
+        native = Path.home() / ".codex/skills" / self.guide.name
+        native.mkdir(parents=True)
+        self.manage()
+        self.assertIn("Externa", str(self.ui.show.call_args))
+        self.assertFalse(self.guide.target.exists())
+        self.ui.confirm.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_native_and_private_preferences_are_visible_without_reading_bodies(self):
+        folder = self.guide.target.parent / "aws-deployment"
+        folder.mkdir(parents=True)
+        data = b"---\nname: aws-deployment\ndescription: AWS\nmetadata:\n  version: 2.1\n---\n"
+        path = folder / "SKILL.md"
+        path.write_bytes(data + b"Private body")
+        self.assertEqual(tools.skill_bytes(path, prefix=True), data)
+        with patch.object(tools, "probe", return_value=(0, '{"skills":[{"name":"aws-deployment"}]}')):
+            notes, pending = skills.choices("AWS CLI v2", tools)
+        self.assertNotIn("aws-deployment", pending)
+        self.assertIn("v2.1", str(notes))
+        (folder / "agents").mkdir()
+        (folder / "agents/openai.yaml").write_text("policy:\n  allow_implicit_invocation: false\n")
+        self.assertNotIn("aws-deployment", tools.skill_catalog()["names"])
+        with self.assertRaises(ValueError):
+            tools.skill_context("aws-deployment", automatic=True)
+        self.assertIn("Private body", tools.skill_context("aws-deployment")["content"])
+
+    def test_large_catalog_and_visible_overflow_do_not_block_exact_reads(self):
+        for idx in range(150):
+            folder = self.guide.target.parent / f"sample-{idx}"
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_bytes(document(folder.name, str(idx)))
+        self.assertEqual(len(tools.skill_catalog()["names"]), 150)
+        with patch.object(tools, "MAX_SKILLS", 1):
+            self.manage()
+            self.assertIn("Catálogo incompleto", str(self.ui.show.call_args))
+            self.assertEqual(tools.skill_context("sample-149", automatic=True)["content"],
+                             document("sample-149", "149").decode())

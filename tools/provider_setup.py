@@ -3378,7 +3378,7 @@ def build_toolchains():
     return module
 
 
-MAX_SKILLS = 128
+MAX_SKILLS = 512
 MAX_SKILL_BYTES = 128 * 1024
 SKILL_HEADER_BYTES = 8 * 1024
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -3416,8 +3416,19 @@ def skill_bytes(path, *, prefix=False):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                 or info.st_mode & 0o022 or not 0 < info.st_size <= MAX_SKILL_BYTES):
             raise ValueError("Unsafe skill file")
-        data = stream.read(SKILL_HEADER_BYTES if prefix else MAX_SKILL_BYTES + 1)
-    if not prefix and len(data) != info.st_size:
+        if prefix:
+            # Stop at the closing delimiter even when the entire guide fits in 8 KiB.
+            header = bytearray()
+            while len(header) < SKILL_HEADER_BYTES:
+                line = stream.readline(SKILL_HEADER_BYTES - len(header))
+                if not line:
+                    break
+                header.extend(line)
+                if len(header) > len(line) and line.rstrip(b"\r\n") == b"---":
+                    break
+            return bytes(header)
+        data = stream.read(MAX_SKILL_BYTES + 1)
+    if len(data) != info.st_size:
         raise ValueError("Skill changed")
     return data
 
@@ -3428,6 +3439,7 @@ def validate_skill_header(name, data):
     if (not re.search(rf"""^name:[ \t]*(['"]?){name}\1[ \t]*\r?$""", fields, re.M)
             or not re.search(r"^description:[ \t]*\S", fields, re.M)):
         raise ValueError("Invalid skill metadata")
+    return fields
 
 
 def skill_document(name, *, preferences=None, header_only=False, automatic=False):
@@ -3441,15 +3453,14 @@ def skill_document(name, *, preferences=None, header_only=False, automatic=False
     if not next((enabled for key, enabled in reversed(preferences) if key in (name, str(path))), True):
         raise ValueError("Disabled skill")
     data = skill_bytes(path, prefix=header_only)
-    validate_skill_header(name, data)
+    fields = validate_skill_header(name, data)
     policy = path.parent / "agents/openai.yaml"
     if (header_only or automatic) and os.path.lexists(policy):
         metadata = skill_bytes(policy)
         if b"allow_implicit_invocation" in metadata and not re.search(
                 rb"(?m)^\s*allow_implicit_invocation:\s*true\s*$", metadata):
             raise ValueError("Explicit invocation required")
-    if not header_only:
-        return data.decode("utf-8")
+    return fields if header_only else data.decode("utf-8")
 
 
 def skill_context(name, *, automatic=False):
@@ -3468,7 +3479,7 @@ def skill_catalog():
         preferences = skill_preferences()
         with os.scandir(root) as entries:
             for index, entry in enumerate(entries):
-                if index >= 512 or len(names) >= MAX_SKILLS:
+                if index >= MAX_SKILLS:
                     return {"status": "partial", "names": sorted(names)}
                 try:
                     skill_document(entry.name, preferences=preferences, header_only=True)

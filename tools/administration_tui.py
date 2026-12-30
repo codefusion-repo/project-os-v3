@@ -664,17 +664,20 @@ class Administration:
         guides = self.provider_skills
         while True:
             label = guides.offer(name) if guides else "No disponibles · revisa la instalación"
-            tail = [("skills", "Guías oficiales — " + label), ("back", "Volver")]
+            tail = [("skills", "Guías oficiales — " + label)]
+            if name == "Google Cloud CLI":
+                tail.append(("play-skills", "Guías oficiales de Google Play"))
+            tail.append(("back", "Volver"))
 
             async def live(focus):
                 details, rows = await refresh(focus)
                 return details, rows + tail
 
             choice = self.ui.menu(name, options + tail, descriptions=info, live=live if refresh else None)
-            if choice != "skills":
+            if choice not in ("skills", "play-skills"):
                 return choice
             if guides:
-                guides.manage(name, self.providers, self.ui)
+                guides.manage("Google Play" if choice == "play-skills" else name, self.providers, self.ui)
             else:
                 self.ui.show(name, ["No se pudo verificar el gestor de guías de Luchtar."])
 
