@@ -17,7 +17,7 @@ NOTES = {
     "ADB": "Las guías de Android no instalan Android CLI ni autorizan dispositivos.",
     "AWS CLI v2": "Actualiza las guías nativas desde AWS Agent Toolkit.",
     "Codex": "Consulta las guías nativas en /skills. Se conservan las instalaciones de Codex.",
-    "Google Drive": "Drive y sus recetas requieren otra guía (gws-shared). Gestión completa en Google Workspace CLI.",
+    "Google Drive": "Las guías de Workspace no conectan cuentas ni instalan la herramienta gws.",
     "Google Play": "Facturación y Engage. Para publicar usa la integración de Google Play de Luchtar.",
     "OCI CLI": "Algunos servicios requieren OCI API MCP u otras herramientas de Oracle.",
     "Sentry": "Las guías con asistentes o scripts se gestionan en el complemento oficial de Sentry.",
@@ -175,6 +175,9 @@ def choices(provider, tools):
     for guide in guides:
         name = guide.name
         label = f"{name} — {guide.purpose} · {guide.repo} · {guide.revision[:12]}"
+        requires = tools.SKILL_REQUIREMENTS.get(name)
+        if requires:
+            label += " · Requiere " + ", ".join(requires)
         if names[name] != 1:
             notes.append(label + " · Nombre ambiguo, no se instalará.")
             continue
@@ -195,6 +198,20 @@ def choices(provider, tools):
     return notes, pending
 
 
+def unavailable_requirement(tools, name, selected, failed):
+    required = name
+    try:
+        if name not in selected:
+            tools.skill_path(name)  # Never fetch a disabled guide as an implicit prerequisite.
+        for required in tools.skill_order([name])[:-1]:
+            if required in failed:
+                return required
+            tools.skill_document(required, header_only=True)
+    except ERRORS:
+        return required
+    return None
+
+
 def manage(provider, tools, ui):
     title = "Guías oficiales · " + provider
     if not GUIDES.get(provider):
@@ -208,21 +225,35 @@ def manage(provider, tools, ui):
                        descriptions=notes, multiple=True)
     if not selected:
         return
-    plan = [pending[name] for name in selected]
+    try:
+        order = tools.skill_order(selected)
+    except ValueError:
+        ui.show(title, ["Hay un ciclo entre los requisitos. Revisa el catálogo de Luchtar."])
+        return
+    # Existing prerequisites stay at their current version unless explicitly selected.
+    plan = [pending[name] for name in order if name in pending
+            and (name in selected or pending[name][1] is None)]
     if not ui.confirm("Confirmar guías · " + provider, [
-            *(label for _, _, label in plan),
-            "Solo se descargarán los documentos elegidos. Omitir conserva tu conexión y tus guías."]):
+            *(label if guide.name in selected else "Requisito · " + label for guide, _, label in plan),
+            "Se descargarán solo los documentos indicados. Omitir conserva tu conexión y tus guías."]):
         return
 
     results = []
     completed = []
+    failed = set()
     for guide, previous, _ in plan:
+        missing = unavailable_requirement(tools, guide.name, selected, failed)
+        if missing:
+            failed.add(guide.name)
+            results.append(f"× {guide.name} · Requisito no disponible. Revisa {missing} antes de reintentar.")
+            continue
         try:
             ui.progress("Descargando y verificando " + guide.name + "…")
             install(guide, previous, tools)
             completed.append(guide.name)
             results.append("✓ " + guide.name + (" · Actualizada" if previous else " · Instalada"))
         except ERRORS:
+            failed.add(guide.name)
             results.append("× " + guide.name + " · Sin cambios. Revisa la red o los archivos y vuelve a marcarla.")
         except (KeyboardInterrupt, EOFError):
             results.append("Operación interrumpida. Vuelve al menú para comprobar el estado.")

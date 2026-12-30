@@ -176,6 +176,110 @@ class ProviderSkills(unittest.TestCase):
                 skills.manage("Google Play", tools, ui)
         self.assertEqual(selected, ["engage-sdk-integration", "play-billing-library-version-upgrade"])
 
+    def write_guide(self, name, body=None):
+        path = self.guide.target.parent / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(document(name, body or f"Only {name}"))
+        return path
+
+    def test_every_provider_uses_the_same_order_and_only_reviewed_edges(self):
+        for provider, group in self.catalog.items():
+            with self.subTest(provider=provider):
+                name = group[0].name
+                self.write_guide(name, "Read ../unrelated/SKILL.md first.")
+                self.write_guide("unrelated")
+                self.write_guide("shared")
+                self.write_guide("nested")
+                requires = {name: ("shared", "nested"), "nested": ("shared",)}
+                with patch.dict(tools.SKILL_REQUIREMENTS, requires, clear=True), \
+                        patch.object(tools, "skill_bytes", wraps=tools.skill_bytes) as read:
+                    bundle = tools.skill_context(name, automatic=True)
+                    self.assertEqual([item["name"] for item in bundle["dependencies"]], ["shared", "nested"])
+                    self.assertTrue(all(item["untrusted_content"] for item in bundle["dependencies"]))
+                    self.assertCountEqual([call.args[0].parent.name for call in read.call_args_list],
+                                          [name, "shared", "nested"])
+                with patch.dict(tools.SKILL_REQUIREMENTS, {}, clear=True):
+                    self.assertNotIn("dependencies", tools.skill_context(name, automatic=True))
+
+    def test_drive_recipe_one_confirmation_and_one_copy_per_prerequisite(self):
+        recipe = "recipe-email-drive-link"
+        self.ui.menu.return_value = [recipe, "gws-drive-upload"]
+        expected = ["gws-shared", "gws-drive", "gws-gmail", recipe, "gws-drive-upload"]
+
+        def create(guide, previous, providers):
+            self.write_guide(guide.name)
+
+        with patch.object(skills, "install", side_effect=create) as install:
+            self.ui.confirm.return_value = False
+            skills.manage("Google Drive", tools, self.ui)
+            install.assert_not_called()
+            self.ui.confirm.reset_mock()
+            self.ui.confirm.return_value = True
+            skills.manage("Google Drive", tools, self.ui)
+        self.ui.confirm.assert_called_once()
+        review = self.ui.confirm.call_args.args[1]
+        self.assertEqual(sum("Requisito ·" in line for line in review), 3)
+        self.assertEqual([c.args[0].name for c in install.call_args_list], expected)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(selector.show_skills(tools, [recipe]), 0)
+        cli = json.loads(output.getvalue())
+        self.assertEqual(cli, tools.skill_context(recipe, automatic=True))
+        self.assertEqual([d["name"] for d in cli["dependencies"]], expected[:3])
+        self.assertNotIn("gws-drive-upload", json.dumps(cli))
+
+    def test_failure_blocks_only_dependents_and_existing_prerequisites_are_reused(self):
+        self.write_guide("gws-shared")
+        self.ui.menu.return_value = ["recipe-organize-drive-folder", "gws-drive-upload"]
+        with patch.object(skills, "install", side_effect=[OSError(), None]) as install:
+            skills.manage("Google Drive", tools, self.ui)
+        self.assertEqual([c.args[0].name for c in install.call_args_list], ["gws-drive", "gws-drive-upload"])
+        self.assertIn("× recipe-organize-drive-folder", str(self.ui.show.call_args))
+
+    def test_disabled_prerequisite_is_not_downloaded_implicitly(self):
+        self.ui.menu.return_value = ["recipe-email-drive-link"]
+        with patch.object(tools, "skill_preferences", return_value=[("gws-shared", False)]):
+            skills.manage("Google Drive", tools, self.ui)
+        self.connect.assert_not_called()
+        self.assertIn("Revisa gws-shared", str(self.ui.show.call_args))
+
+    def test_missing_disabled_or_explicit_only_dependency_cannot_return_partial_content(self):
+        root = "gws-drive"
+        self.write_guide(root)
+
+        def unavailable():
+            self.assertNotIn(root, tools.skill_catalog()["names"])
+            for automatic in (True, False):
+                with self.assertRaisesRegex(ValueError, "SKILL_DEPENDENCY_UNAVAILABLE"):
+                    tools.skill_context(root, automatic=automatic)
+            with patch("sys.stdout", new_callable=io.StringIO) as output, patch("sys.stderr"):
+                self.assertEqual(selector.show_skills(tools, [root]), 2)
+                self.assertEqual(output.getvalue(), "")
+
+        unavailable()
+        dep = self.write_guide("gws-shared")
+        config = Path.home() / ".codex/config.toml"
+        config.parent.mkdir(mode=0o700)
+        config.touch(mode=0o600)
+        config.write_text('[[skills.config]]\nname="gws-shared"\nenabled=false\n')
+        unavailable()
+        config.unlink()
+        (dep.parent / "agents").mkdir()
+        (dep.parent / "agents/openai.yaml").write_text("policy:\n  allow_implicit_invocation: false\n")
+        unavailable()
+        self.assertIn("Only gws-shared", tools.skill_context("gws-shared")["content"])
+
+    def test_cycles_and_combined_limit_fail_closed_without_affecting_other_guides(self):
+        for name in ["gws-drive", "gws-shared", "unrelated"]:
+            self.write_guide(name)
+        with patch.dict(tools.SKILL_REQUIREMENTS, {"gws-shared": ("gws-drive",)}):
+            self.assertEqual(tools.skill_catalog()["names"], ["unrelated"])
+            with self.assertRaisesRegex(ValueError, "CYCLIC_SKILL_DEPENDENCY"):
+                tools.skill_context("gws-drive", automatic=True)
+        with patch.object(tools, "MAX_SKILL_BYTES", 90):
+            with self.assertRaisesRegex(ValueError, "SKILL_CONTEXT_TOO_LARGE"):
+                tools.skill_context("gws-drive", automatic=True)
+        self.assertIn("gws-drive", tools.skill_catalog()["names"])
+
     def test_unknown_provider_cannot_trigger_a_download(self):
         skills.manage("Unknown", tools, self.ui)
         self.ui.confirm.assert_not_called()
@@ -188,6 +292,10 @@ class ProviderSkills(unittest.TestCase):
         offers = [g for group in self.catalog.values() for g in group]
         self.assertEqual(len(offers), len({g.name for g in offers}))
         self.assertLessEqual(len(offers), tools.MAX_SKILLS)
+        for group in self.catalog.values():
+            names = {g.name for g in group}
+            self.assertEqual(set(tools.skill_order(names)), names)
+        self.assertTrue(set(tools.SKILL_REQUIREMENTS) <= {g.name for g in offers})
         for guide in offers:
             self.assertTrue(guide.purpose)
             self.assertRegex(guide.revision, "^[a-f0-9]{40}$")
