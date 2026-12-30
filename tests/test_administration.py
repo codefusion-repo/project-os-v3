@@ -2651,11 +2651,12 @@ class OpenCodex(unittest.TestCase):
         self.assertLess(path.index(str(user_bin)), path.index(str(admin_bin)))
         self.assertEqual(path.count(str(user_bin)), 1)
 
-    def test_interactive_permissions_preserve_delegated_profile_and_menu_focus(self):
+    def test_interactive_network_preserves_delegated_profile_and_menu_focus(self):
         self.ui.menu.side_effect = ["codex", "start", "exit"]
         profile = self.home / "codex" / "config.toml"
         profile.parent.mkdir()
-        delegated = b'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+        delegated = (b'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+                     b'[sandbox_workspace_write]\nnetwork_access = false\n')
         profile.write_bytes(delegated)
         env = {"CODEX_HOME": str(profile.parent), "LUCHTAR_CONSOLE": "1", "OPENAI_API_KEY": "ignored"}
         with patch.dict(os.environ, env), \
@@ -2667,6 +2668,7 @@ class OpenCodex(unittest.TestCase):
         args, kwargs = self.launch.call_args
         self.assertEqual(args, (["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
                                  "-c", 'approvals_reviewer="user"',
+                                 "-c", "sandbox_workspace_write.network_access=true",
                                  "-c", "developer_instructions=" + json.dumps(self.adapter, ensure_ascii=False)],))
         self.document.assert_called_once_with(self.admin.root, "a" * 40, "adapters/terminal-agent.md", isolated=True)
         self.assertFalse((self.home / "MiProyecto" / "AGENTS.md").exists())

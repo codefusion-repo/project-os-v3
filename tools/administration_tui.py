@@ -591,7 +591,7 @@ class Administration:
         choice = self.ui.menu("Abrir Codex", options + [
             ("start", "Abrir ~/MiProyecto — Crear la carpeta si falta"),
             ("manual", "Elegir otra carpeta de Ubuntu"), ("back", "Volver")],
-            descriptions=["Elige una carpeta de confianza. Codex podrá editar el proyecto y pedirte acceso adicional.",
+            descriptions=["Elige una carpeta de confianza. Codex podrá editar el proyecto y conectarse a internet.",
                           "Si necesitas iniciar sesión, sigue los pasos de Codex. Al salir volverás al menú."])
         if choice in (None, "back"):
             return None
@@ -634,6 +634,7 @@ class Administration:
         # Keep delegated defaults in CODEX_HOME. Only this interactive process requests user approval.
         command = ["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
                    "-c", 'approvals_reviewer="user"',
+                   "-c", "sandbox_workspace_write.network_access=true",
                    "-c", "developer_instructions=" + json.dumps(adapter, ensure_ascii=False)]
         env = tools.native_environment(command)
         env.pop("LUCHTAR_CONSOLE", None)
