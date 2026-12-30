@@ -3380,6 +3380,7 @@ def build_toolchains():
 
 MAX_SKILLS = 128
 MAX_SKILL_BYTES = 128 * 1024
+SKILL_HEADER_BYTES = 8 * 1024
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
@@ -3415,10 +3416,18 @@ def skill_bytes(path, *, prefix=False):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                 or info.st_mode & 0o022 or not 0 < info.st_size <= MAX_SKILL_BYTES):
             raise ValueError("Unsafe skill file")
-        data = stream.read(8192 if prefix else MAX_SKILL_BYTES + 1)
+        data = stream.read(SKILL_HEADER_BYTES if prefix else MAX_SKILL_BYTES + 1)
     if not prefix and len(data) != info.st_size:
         raise ValueError("Skill changed")
     return data
+
+
+def validate_skill_header(name, data):
+    header = re.match(rb"---\r?\n(.*?)\r?\n---(?:\r?\n|$)", data[:SKILL_HEADER_BYTES], re.S)
+    fields = header[1].decode("utf-8") if header else ""
+    if (not re.search(rf"""^name:[ \t]*(['"]?){name}\1[ \t]*\r?$""", fields, re.M)
+            or not re.search(r"^description:[ \t]*\S", fields, re.M)):
+        raise ValueError("Invalid skill metadata")
 
 
 def skill_document(name, *, preferences=None, header_only=False):
@@ -3432,11 +3441,7 @@ def skill_document(name, *, preferences=None, header_only=False):
     if not next((enabled for key, enabled in reversed(preferences) if key in (name, str(path))), True):
         raise ValueError("Disabled skill")
     data = skill_bytes(path, prefix=header_only)
-    header = re.match(rb"---\r?\n(.*?)\r?\n---(?:\r?\n|$)", data, re.S)
-    fields = header[1].decode("utf-8") if header else ""
-    if (not re.search(rf"""^name:[ \t]*(['"]?){name}\1[ \t]*\r?$""", fields, re.M)
-            or not re.search(r"^description:[ \t]*\S", fields, re.M)):
-        raise ValueError("Invalid skill metadata")
+    validate_skill_header(name, data)
     if not header_only:
         return data.decode("utf-8")
     policy = path.parent / "agents/openai.yaml"

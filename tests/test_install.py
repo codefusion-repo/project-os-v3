@@ -240,6 +240,8 @@ def canonical_json(endpoint):
                                   text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(projects.stdout), {"projects": [], "local": True})
         self.assertFalse((self.home / ".luchtar-memory").exists())
+        methodology = subprocess.check_output([self.launcher, "--methodology"], cwd=self.cwd, env=self.env)
+        self.assertEqual(methodology, f"PROJECT_OS.md @ {self.sha}\n".encode() + (ROOT / "PROJECT_OS.md").read_bytes())
         guide = self.home / ".agents/skills/demo/SKILL.md"
         guide.parent.mkdir(parents=True)
         guide.write_text("---\nname: demo\ndescription: Example\n---\nGuide text\n")

@@ -3227,6 +3227,13 @@ class IntegrationDiscovery(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         self.assertEqual(len(result["names"]), 1)
 
+    def test_discovery_and_read_enforce_the_same_header_limit(self):
+        path = self.install_skill()
+        path.write_text("---\nname: aws-demo\ndescription: " + "x" * 8192 + "\n---\nGuide\n")
+        self.assertEqual(setup.skill_catalog()["names"], [])
+        with self.assertRaises(ValueError):
+            setup.skill_document("aws-demo")
+
     def test_explicit_only_skill_stays_out_of_automatic_discovery(self):
         path = self.install_skill()
         policy = path.parent / "agents/openai.yaml"

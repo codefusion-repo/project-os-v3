@@ -28,7 +28,7 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 ### Guías compartidas entre Browser Chat y Codex
 
-Los [adaptadores de Browser Chat](../adapters/browser-chat.md) y [terminal](../adapters/terminal-agent.md) indican al agente que consulte el catálogo al comenzar una tarea técnica. En ChatGPT actualiza la entrada privada una vez y conserva el bloque de memoria. **Abrir Codex** carga el adaptador instalado al abrir una sesión nueva. Los proyectos con una copia anterior en `AGENTS.md` conservan esa copia.
+[Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define el descubrimiento automático para ambos agentes. Tras actualizar Luchtar, basta con iniciar una sesión nueva en los proyectos que ya consultan la metodología central. No hace falta editar `AGENTS.md` ni las instrucciones privadas de ChatGPT.
 
 Prueba con «Prepara un plan de despliegue en AWS sin modificar recursos». El agente puede encontrar `aws-deployment` y consultar su guía si está instalada. El catálogo ayuda a elegir. La autenticación y el permiso para desplegar se comprueban por separado.
 
