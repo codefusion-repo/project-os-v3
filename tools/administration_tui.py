@@ -423,11 +423,14 @@ def verify_device(devices, usb, key):
         return "Teléfono USB · " + (status or "Sin registro")
     for name, state in devices.emulators(inventory).items():
         if key == emulator_key(name, state):
-            return f"Emulador · {name} · {ADB_STATUS[state.status]}"
+            return emulator_status(name, state)
     return "El emulador cambió o se desconectó. Revisa la lista."
 
 
-def adb_menu(devices, usb, installed):
+ADB_UNAVAILABLE = "Servidor ADB no disponible. Comprueba ADB en Windows."
+
+
+def adb_devices(devices, usb):
     # The native adb client can replace the Windows server. Poll only its read API.
     try:
         inventory = devices.query(b"host:devices-l")
@@ -445,11 +448,33 @@ def adb_menu(devices, usb, installed):
         else:
             options.extend([("phone", "Verificar conexión USB"),
                             ("usb-remove", "Desconectar dispositivo — Retirar el registro USB")])
-    emulators = devices.emulators(inventory or b"")
-    for name, state in emulators.items():
-        options.append((emulator_key(name, state), f"Emulador · {name} · {ADB_STATUS[state.status]}"))
-    info = [summary, (f"Emuladores detectados · {len(emulators)}" if inventory is not None else
-                      "Servidor ADB no disponible. Comprueba ADB en Windows."), state_row("Herramienta", installed)]
+    emulators = None if inventory is None else devices.emulators(inventory)
+    return summary, options, emulators
+
+
+def emulator_status(name, state):
+    return f"Emulador · {name} · {ADB_STATUS[state.status]}"
+
+
+def qa_devices(devices, usb):
+    phone, _, emulators = adb_devices(devices, usb)
+    if emulators is None:
+        return [phone, ADB_UNAVAILABLE]
+    if not emulators:
+        return [phone, "Emulador · No detectado"]
+    lines = [phone]
+    if len(emulators) > 1:
+        lines.append("Para probar en un emulador, deja solo uno abierto.")
+    lines.extend(emulator_status(name, state) for name, state in emulators.items())
+    return lines
+
+
+def adb_menu(devices, usb, installed):
+    summary, options, emulators = adb_devices(devices, usb)
+    for name, state in (emulators or {}).items():
+        options.append((emulator_key(name, state), emulator_status(name, state)))
+    count = ADB_UNAVAILABLE if emulators is None else f"Emuladores detectados · {len(emulators)}"
+    info = [summary, count, state_row("Herramienta", installed)]
     options.append(("configure", "Conectar por TCP"))
     if installed == "Instalado":
         options.extend([("verify", "Verificar otro transporte"), ("disconnect", "Desconectar TCP")])
@@ -2343,6 +2368,15 @@ class Administration:
         def query(*args):
             return self.providers.bridge_query(python, self.instance, *args)
 
+        devices = self.adb_module("android_devices")
+        usb = self.adb_module("android_usb")
+        hints = ["Sesiones asistidas de los últimos 50 Jobs.",
+                 "Si ya inició la prueba un agente, abre esa sesión."]
+
+        async def refresh(_focus):
+            status = await asyncio.to_thread(qa_devices, devices, usb)
+            return status + hints, options
+
         while True:
             recent = query("qa-recent")
             if not recent:
@@ -2356,9 +2390,9 @@ class Administration:
             for s in sessions:
                 date = s["created_at"][:19].replace("T", " ")
                 options.append((s["job_id"], f"{date} UTC · {s['package']} · {s['duration_ms'] / 1000:.3f} s"))
-            choice = self.ui.menu("QA Android", options + [("back", "Volver")],
-                                  descriptions=["Sesiones asistidas de los últimos 50 Jobs.",
-                                                "Si ya inició la prueba un agente, abre esa sesión."])
+            options.append(("back", "Volver"))
+            choice = self.ui.menu("QA Android", options, live=refresh,
+                                  descriptions=["Consultando dispositivos Android…"])
             if choice in (None, "back"):
                 return
             if choice not in ("helper", "usb", "emulator"):

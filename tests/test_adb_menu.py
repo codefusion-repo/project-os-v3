@@ -63,6 +63,41 @@ class AdbMenu(unittest.TestCase):
             self.admin.native("ADB")
         self.assertEqual([c.args[0] for c in self.devices.query.call_args_list], [b"host:devices-l"] * 2)
 
+    def test_qa_displays_devices_live_without_starting_a_job(self):
+        self.register()
+        self.admin.instance = self.home
+        self.admin.python = Mock(return_value="python")
+
+        def choose(name, options, *, live, **kwargs):
+            self.assertEqual(name, "QA Android")
+            lines, rows = asyncio.run(live(None))
+            self.assertIn("Teléfono USB · Registrado · Conectado", lines)
+            self.assertIn("Emulador · emulator-5554 · Conectado", lines)
+            self.assertIn("Emulador · emulator-5556 · Sin conexión", lines)
+            self.assertIn("solo uno", lines[1])
+            self.assertNotIn("TestPhone", str(lines))
+            self.assertEqual(rows, options)
+            self.devices.query.return_value = b"emulator-5558 device transport_id:4\n"
+            lines, updated = asyncio.run(live(None))
+            self.assertIn("Ausente", lines[0])
+            self.assertEqual(lines[1], "Emulador · emulator-5558 · Conectado")
+            self.assertNotIn("emulator-5554", str(lines))
+            self.assertEqual(updated, options)
+            return "back"
+
+        self.ui.menu.side_effect = choose
+        with patch.object(setup, "bridge_query", return_value={"active": [], "sessions": []}) as query:
+            self.admin.android_qa()
+        query.assert_called_once_with("python", self.home, "qa-recent")
+        self.assertEqual([call.args for call in self.devices.query.call_args_list], [(b"host:devices-l",)] * 2)
+
+    def test_qa_distinguishes_no_devices_from_unavailable_adb(self):
+        self.devices.query.return_value = b""
+        self.assertEqual(tui.qa_devices(self.devices, self.usb),
+                         ["Teléfono USB · Sin registro", "Emulador · No detectado"])
+        self.devices.query.side_effect = OSError()
+        self.assertIn("Servidor ADB no disponible", tui.qa_devices(self.devices, self.usb)[1])
+
     def test_verify_one_phone_ignores_other_transports_and_rechecks_identity(self):
         self.register()
         info, options = self.menu()
