@@ -425,7 +425,12 @@ def project_memory(args, actor, state, maintenance=None):
     from . import memory
 
     def change(operation):
-        with maintenance.locked() if maintenance else nullcontext():
+        # An operator can pause between importing memory and preparing the service.
+        preparing = maintenance and not os.path.lexists(maintenance.root / "service")
+        lock = maintenance.locked() if maintenance else nullcontext()
+        with exclusive_lifecycle() if preparing else lock:
+            if preparing and (os.path.lexists(maintenance.root / "service") or "PROJECT_OS_JOB_EVIDENCE" in os.environ):
+                raise ValueError("MEMORY_PROJECT_CHANGED")
             pending = maintenance and maintenance.current()
             if pending and pending["state"] not in TERMINAL:
                 raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")

@@ -968,7 +968,7 @@ def main(argv=None):
             print(str(exc), file=sys.stderr)
             return 2
     if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "supabase", "vercel", "sentry", "netlify", "cloudflare",
-                            "infisical", "integrations", "github"):
+                            "infisical", "integrations", "github", "drive", "resend"):
         revision = project_local.managed_revision(ROOT, clean=True)
         if not revision:
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
@@ -976,6 +976,10 @@ def main(argv=None):
         # Explicit execution of a native provider CLI, independent of prompt generation.
         provider = load_tool("provider_setup")
         provider.activate_native_paths(ROOT)
+        if argv[0] in ("drive", "resend"):
+            module = "drive_delivery" if argv[0] == "drive" else "resend"
+            return subprocess.call([*provider.local_source_command(
+                ROOT, revision, "project_os_bridge." + module, sys.executable), *argv[1:]])
         if argv[0] == "github":
             return provider.github_command(argv[1:])
         if argv[0] == "aws":

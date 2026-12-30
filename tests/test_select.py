@@ -72,6 +72,17 @@ class CommandLine(unittest.TestCase):
                              ["/verified/python", "-I", "-B", "-m", "project_os_bridge.admin", *args])
             provider.local_source_command.assert_called_once()
 
+    def test_delivery_commands_execute_only_the_reviewed_client(self):
+        for command, module in (("drive", "drive_delivery"), ("resend", "resend")):
+            with (patch.object(selector.project_local, "managed_revision", return_value="b" * 40),
+                  patch.object(selector, "load_tool") as load, patch.object(subprocess, "call", return_value=1) as run):
+                provider = load.return_value
+                provider.local_source_command.return_value = ["reviewed"]
+                self.assertEqual(selector.main([command, "--help"]), 1)
+                provider.local_source_command.assert_called_once_with(
+                    ROOT, "b" * 40, "project_os_bridge." + module, sys.executable)
+                run.assert_called_once_with(["reviewed", "--help"])
+
     def test_netlify_explicit_entrypoint_requires_the_managed_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run([sys.executable, str(SCRIPT), "netlify", "--verify"],

@@ -2444,6 +2444,21 @@ class ContextualBridgeMenu(unittest.TestCase):
                 else:
                     self.assertEqual(ui.shown, [])
 
+    def test_drive_and_resend_use_verified_clients_without_setting_up_bridge(self):
+        for name, module in (("Google Drive", "drive_setup"), ("Resend", "resend")):
+            admin, _ = self.admin(["back"])
+            with (tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)),
+                  patch.object(admin, "python", return_value=None),
+                  patch.object(setup, "reviewed_local_admin", return_value="a" * 40),
+                  patch.object(setup, "probe", return_value=(0, '{"configured":false}')) as probe):
+                admin.root = Path(folder)
+                admin.api_provider(name)
+                self.assertEqual(probe.call_args.args[0][-2:], ["project_os_bridge." + module, "status"])
+                instance = Path(folder) / ".project-os-bridge"
+                self.assertFalse(instance.exists())
+                instance.mkdir()
+                self.assertIsNone(setup.local_client(admin.root, module))
+
     def test_drive_disconnect_tui_reports_native_confirmation_only_after_success(self):
         admin, ui = self.admin(["disconnect", "disconnect", "disconnect", "disconnect", "back"])
         ui.command_result = ui.show
@@ -2614,6 +2629,20 @@ class OpenCodex(unittest.TestCase):
         self.document = self.enterContext(patch.object(self.admin.local, "git_document", return_value=self.adapter))
         self.enterContext(patch.object(tui.shutil, "which", return_value="/bin/codex"))
         self.launch = self.enterContext(patch.object(setup, "execute", return_value=0))
+
+    def test_codex_resolves_the_user_launcher_before_the_windows_admin_entry(self):
+        user_bin = self.home / ".local/bin"
+        admin_bin = self.home / "sbin"
+        for directory in (user_bin, admin_bin):
+            directory.mkdir(parents=True)
+            (directory / "luchtar").touch(mode=0o700)
+        self.ui.menu.return_value = "start"
+        with patch.dict(os.environ, PATH=os.pathsep.join(map(str, (admin_bin, user_bin)))):
+            setup.activate_native_paths(self.admin.root)
+            self.admin.open_codex()
+        path = self.launch.call_args.kwargs["env"]["PATH"].split(os.pathsep)
+        self.assertLess(path.index(str(user_bin)), path.index(str(admin_bin)))
+        self.assertEqual(path.count(str(user_bin)), 1)
 
     def test_interactive_permissions_preserve_delegated_profile_and_menu_focus(self):
         self.ui.menu.side_effect = ["codex", "start", "exit"]
@@ -3113,6 +3142,8 @@ class IntegrationDiscovery(unittest.TestCase):
         self.assertEqual(set(empty["toolchains"]), set(setup.build_toolchains().TOOLS))
         self.assertEqual(empty["integrations"]["Git y GitHub"]["tools"], {"git": True, "gh": False})
         self.assertFalse(empty["integrations"]["ADB"]["tools"]["adb"])
+        for name, command in (("Google Drive", "drive"), ("Resend", "resend")):
+            self.assertEqual(empty["integrations"][name]["authentication"][0]["route"], "luchtar " + command)
         aws = empty["integrations"]["AWS CLI v2"]["authentication"][0]
         self.assertEqual(aws["verify_profile"], "luchtar aws --profile NOMBRE --verify")
         gcloud = empty["integrations"]["Google Cloud CLI"]["authentication"][0]

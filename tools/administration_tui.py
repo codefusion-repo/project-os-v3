@@ -1480,11 +1480,12 @@ class Administration:
 
     def api_provider(self, name):
         python = self.python()
-        if not python:
-            self.ui.show(name, ["Instala el runtime revisado desde Integraciones → Local Bridge."])
-            return
         module = "drive_setup" if name == "Google Drive" else "resend"
-        cmd = [str(python), "-I", "-m", "project_os_bridge." + module]
+        cmd = ([str(python), "-I", "-m", "project_os_bridge." + module]
+               if python else self.providers.local_client(self.root, module))
+        if not cmd:
+            self.ui.show(name, ["No se pudo verificar el cliente. Revisa la instalación de Luchtar."])
+            return
         while True:
             rc, output = self.providers.probe([*cmd, "status"])
             result = {} if rc else json.loads(output)
@@ -1546,7 +1547,7 @@ class Administration:
                 self.ui.command_result(name, [RESEND_VERIFICATION.get(verification, RESEND_VERIFICATION["unconfirmed"])])
                 continue
             action = cmd
-            if module == "resend":
+            if python and module == "resend":
                 # A retained wheel may predate sender-bound notification consent.
                 revision = self.providers.reviewed_local_admin(self.root)
                 if not revision:
@@ -2565,7 +2566,7 @@ class Administration:
                        for i, item in enumerate(projects)]
             description = ["Todos los repositorios de un proyecto comparten una memoria."]
             if local:
-                description.append("Memoria local de Codex. Si conectas Local Bridge, usará su propio historial.")
+                description.append("Memoria local de Codex. Al conectar Local Bridge podrás compartir el historial con ChatGPT.")
             choice = self.ui.menu(title, [("new", "Crear proyecto"), *options, ("back", "Volver")],
                                   descriptions=description)
             if choice in (None, "back"):

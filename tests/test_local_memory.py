@@ -48,6 +48,16 @@ class LocalMemory(unittest.TestCase):
             admin.main()
         return json.loads(output.getvalue())
 
+    def test_delivery_clients_require_only_the_ui_dependencies(self):
+        for module in ("drive_setup", "drive_delivery", "resend"):
+            with self.subTest(module=module):
+                result = subprocess.run([sys.executable, "-IB", "-c",
+                    "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+                    "runpy.run_module(sys.argv.pop(1),run_name='__main__')",
+                    str(SOURCE), "project_os_bridge." + module, "--help"], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.instance.exists())
+
     def test_history_and_search_without_a_bridge_or_project_file(self):
         self.assertEqual(self.cli("projects"), {"projects": [], "local": True})
         self.cli("read", error="MEMORY_PROJECT_REQUIRED")
