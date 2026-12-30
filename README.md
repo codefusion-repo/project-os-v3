@@ -45,7 +45,7 @@ En **Integraciones**, elige solo lo que necesites. Las acciones varían según l
 - **Verificar** consulta el estado de la herramienta o la sesión.
 - **Desconectar** retira la sesión o el acceso local.
 
-En **Integraciones → proveedor → Guías oficiales**, marca una o varias con **Espacio**. Pulsa **Enter** para revisar el origen y la versión, y **Continuar** para confirmar la selección. **Esc** u **Omitir** conservan la conexión. Desmarcar una guía o desconectar la cuenta tampoco la borra.
+En **Integraciones → proveedor → Guías oficiales**, marca una o varias con **Espacio**. Pulsa **Enter** para revisar la selección y las guías obligatorias que falten. Comprueba el origen y la versión antes de confirmar con **Continuar**. **Esc** u **Omitir** conservan la conexión. Desmarcar una guía o desconectar la cuenta tampoco la borra.
 
 Abre un chat nuevo en ChatGPT o Codex CLI y pide «Planifica la entrega de mi web con AWS CodePipeline». Luego prueba «Compara DynamoDB y RDS para mis pedidos». Si instalaste ambas guías, el agente puede elegir la de despliegue y después la de bases de datos. No necesitas recordar sus nombres. Consulta la [cobertura por proveedor](docs/PRODUCT.md#guías-compartidas-entre-browser-chat-y-codex).
 

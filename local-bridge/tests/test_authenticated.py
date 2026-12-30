@@ -1255,9 +1255,10 @@ class AuthTests(unittest.TestCase):
             self.assertIn(response.status_code, (401, 403))
             diagnostic.collect.assert_called_once()
 
-    def test_single_guide_requires_access_before_and_after_read(self):
+    def test_guide_and_dependencies_require_access_before_and_after_read(self):
         diagnostic = Mock()
-        guide = {"name": "aws-deployment", "untrusted_content": True, "content": "Selected guide only"}
+        guide = {"name": "gws-drive", "untrusted_content": True, "content": "Selected guide only",
+                 "dependencies": [{"name": "gws-shared", "content": "Shared prerequisite", "untrusted_content": True}]}
         diagnostic.skill_context.return_value = guide
         app = build_http_app(self.verifier, Jobs(self.root), diagnostics=diagnostic)
         request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1275,6 +1276,7 @@ class AuthTests(unittest.TestCase):
             self.assertTrue(reply["isError"])
             self.assertIn("DENIED", reply["content"][0]["text"])
             self.assertNotIn(guide["content"], json.dumps(reply))
+            self.assertNotIn("Shared prerequisite", json.dumps(reply))
 
     def test_token_revocation_during_grouped_context_blocks_disclosure(self):
         from project_os_bridge.github_context import read_context

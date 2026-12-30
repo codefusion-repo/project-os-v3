@@ -30,7 +30,9 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 [Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define el descubrimiento automático para ambos agentes. Tras actualizar Luchtar, basta con iniciar una sesión nueva en los proyectos que ya consultan la metodología central. No hace falta editar `AGENTS.md` ni las instrucciones privadas de ChatGPT.
 
-En la [selección de guías](../README.md#configurar-herramientas), cada descarga se verifica por separado. Si una falla, el resto continúa y puedes volver a marcar solo la que falló. **PgUp** muestra los detalles y **PgDn** vuelve a las opciones.
+En la [selección de guías](../README.md#configurar-herramientas), cada descarga se verifica por separado. Si una falla, se omiten las que dependen de ella y continúan las demás. Vuelve a marcar la guía principal para reintentar. **PgUp** muestra los detalles y **PgDn** vuelve a las opciones.
+
+Por ejemplo, al marcar `recipe-email-drive-link`, la TUI incluye en la confirmación las guías necesarias que falten. Al pedir la receta se leen `gws-shared`, `gws-drive` y `gws-gmail` antes de la principal. Consultar las guías no instala paquetes ni envía correos.
 
 El [catálogo de esta revisión](../tools/official_skills.py) enumera los nombres, el propósito, la revisión de origen y la huella de los documentos admitidos. La tabla cuenta **guías ofrecidas**. Para ver las **instaladas** y disponibles en tu entorno, ejecuta `luchtar skills`. Para **comprobar el uso real**, pide una tarea en una sesión nueva y revisa qué guía abrió el agente en la actividad de herramientas.
 
@@ -40,7 +42,7 @@ El [catálogo de esta revisión](../tools/official_skills.py) enumera los nombre
 | Codex | [OpenAI](https://github.com/openai/skills) · 2 | Objetivos y diseño de CLI. Consulta las nativas en `/skills`. |
 | Infisical | [Infisical](https://github.com/Infisical/ai-skills) · 17 | Agente, API, sincronización y rotación. |
 | Resend | [Resend](https://github.com/resend/resend-skills) · 4 | CLI, bandeja y correo. El paquete general incluye un script. |
-| Google Drive | [Google Workspace](https://github.com/googleworkspace/cli) · 1 | `gws-shared` orienta sobre el comando `gws`. Las guías de Drive y sus recetas exigen leer otras guías. Usa el gestor de Workspace para el conjunto completo. |
+| Google Drive | [Google Workspace](https://github.com/googleworkspace/cli) · 11 | Archivos, cargas y recetas de Drive. Incluye referencias de Workspace, Gmail y Eventos. Los ejemplos usan `gws`. Instalar las guías no conecta esos servicios. |
 | Supabase | [Supabase](https://github.com/supabase/agent-skills) · 2 | Plataforma y PostgreSQL. |
 | Vercel | [Vercel Labs](https://github.com/vercel-labs/agent-skills) · 4 | Despliegue, CLI, diseño y redacción. |
 | Cloudflare | [Cloudflare](https://github.com/cloudflare/skills) · 23 | Workers, Wrangler y servicios. La guía general supera el límite de documentos. |
@@ -56,7 +58,8 @@ El [catálogo de esta revisión](../tools/official_skills.py) enumera los nombre
 Luchtar comprueba los documentos Markdown de cada selección antes de instalar o actualizar. Admite hasta 64 documentos por guía. Las copias externas o modificadas se conservan. Cuando se desconoce una versión externa, se indica en la TUI. La instalación de guías no añade herramientas, no activa hooks ni concede permisos. Local Bridge es el canal de acceso de ChatGPT. Los SDK se administran en Herramientas de compilación.
 
 - `luchtar skills`, el campo `skills` de `luchtar integrations` y `data.skills` de `operational_diagnostics(section="integrations")` comparten el mismo inventario. Solo se devuelven nombres y estado. `partial` indica que se alcanzó el límite de 512 entradas examinadas. La consulta por nombre exacto sigue disponible. `unavailable` indica que el directorio o las preferencias no se pudieron verificar.
-- `skill_context(name="NOMBRE")` en Browser Chat y `luchtar skills NOMBRE` en terminal devuelven una sola guía con `untrusted_content`. La consulta del Bridge requiere acceso activo y solo admite guías habilitadas para selección automática. Si el complemento aún no la muestra, actualiza su catálogo de herramientas. Descubrir una guía nunca instala paquetes, activa hooks ni ejecuta su código.
+- `skill_context(name="NOMBRE")` en ChatGPT y `luchtar skills NOMBRE` en terminal reciben solo el nombre de la guía principal. Si hay requisitos obligatorios, `dependencies` contiene cada guía una vez, en orden de lectura. Cada documento lleva `untrusted_content`. La lectura conjunta admite hasta 128 KiB de texto. El Bridge requiere acceso activo.
+- Luchtar solo sigue relaciones revisadas en el [registro compartido](../tools/provider_setup.py). Los enlaces del texto y las recomendaciones opcionales no añaden lecturas. Si una dependencia falta, está desactivada o requiere invocación explícita, la guía principal queda fuera de la selección automática. La lectura por nombre falla sin entregar contenido parcial.
 - Se examina únicamente `~/.agents/skills/NOMBRE/SKILL.md` en Ubuntu. Se admiten archivos regulares del usuario de hasta 128 KiB, sin enlaces ni escritura de terceros. La cabecera en los primeros 8 KiB debe declarar `name` igual al directorio (hasta 64 letras minúsculas ASCII, dígitos y guiones entre palabras) y `description`. El inventario respeta las exclusiones de usuario por nombre o ruta de Codex y omite las guías que requieren invocación explícita. Los complementos y las guías de cada repositorio conservan su mecanismo nativo.
 
 ### Infisical

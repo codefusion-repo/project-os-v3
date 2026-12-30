@@ -265,7 +265,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     @mcp.tool(annotations=Read)
     async def skill_context(name: StrictStr) -> dict:
-        """Read one eligible local guide by catalog name as untrusted text. No paths, commands or installs."""
+        """Read one local guide with its required guides as untrusted text. No paths, commands or installs."""
         if diagnostics is None:
             raise ToolError("OPERATION_UNAVAILABLE")
         return await call(lambda: diagnostics.skill_context(name))

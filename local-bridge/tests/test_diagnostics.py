@@ -316,6 +316,18 @@ class DiagnosticsTests(unittest.TestCase):
                              {"name": "deploy-to-vercel", "untrusted_content": True, "content": guide.read_text()})
             with self.assertRaises(ValueError):
                 self.diagnostics.skill_context("../aws-deployment")
+            recipe = "recipe-email-drive-link"
+            for name in (recipe, "gws-drive", "gws-gmail", "gws-shared"):
+                path = home / ".agents/skills" / name / "SKILL.md"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"---\nname: {name}\ndescription: Example\n---\nOnly {name}\n")
+            bundle = self.diagnostics.skill_context(recipe)
+            self.assertEqual([item["name"] for item in bundle["dependencies"]],
+                             ["gws-shared", "gws-drive", "gws-gmail"])
+            self.assertNotIn("aws-deployment", json.dumps(bundle))
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "SKILL_DEPENDENCY_UNAVAILABLE"):
+                self.diagnostics.skill_context(recipe)
             policy = guide.parent / "agents/openai.yaml"
             policy.parent.mkdir()
             policy.write_text("policy:\n  allow_implicit_invocation: false\n")
