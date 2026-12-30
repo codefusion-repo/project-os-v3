@@ -2637,10 +2637,17 @@ class OpenCodex(unittest.TestCase):
             directory.mkdir(parents=True)
             (directory / "luchtar").touch(mode=0o700)
         self.ui.menu.return_value = "start"
-        with patch.dict(os.environ, PATH=os.pathsep.join(map(str, (admin_bin, user_bin)))):
+        sessions = {name: str(self.home / name) for name in
+                    ("CODEX_HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
+        manager = [f"{key}={value}" for key, value in sessions.items()] + [f"PATH={admin_bin}:{user_bin}"]
+        with patch.dict(os.environ):
+            setup.use_service_environment(run=lambda _: (0, json.dumps({"type": "as", "data": manager})))
             setup.activate_native_paths(self.admin.root)
             self.admin.open_codex()
-        path = self.launch.call_args.kwargs["env"]["PATH"].split(os.pathsep)
+            launched = self.launch.call_args.kwargs["env"]
+            self.assertEqual(launched["PATH"], os.environ["PATH"])
+            self.assertEqual({name: launched.get(name) for name in sessions}, sessions)
+        path = launched["PATH"].split(os.pathsep)
         self.assertLess(path.index(str(user_bin)), path.index(str(admin_bin)))
         self.assertEqual(path.count(str(user_bin)), 1)
 
