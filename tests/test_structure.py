@@ -70,7 +70,12 @@ class Structure(unittest.TestCase):
     def test_first_task_matches_terminal_menus(self):
         guide = (ROOT / "README.md").read_text()
         first = guide.split("## Primera tarea\n", 1)[1].split("\n## ", 1)[0]
-        local, remote = first.split("### Probar un Job desde ChatGPT")
+        setup = guide.split("## Configuración inicial\n", 1)[1].split("\n## ", 1)[0]
+        local, remote = setup.split("### Conectar con ChatGPT")
+        self.assertIn("**Abrir Codex**", first)
+        self.assertIn("luchtar --methodology", first)
+        self.assertNotIn("complemento", first)
+        self.assertIn("### Probar un Job desde ChatGPT", remote)
         self.assertIn("SDKs y herramientas de build", local)
         self.assertIn("Integraciones → Herramientas de compilación", local)
         self.assertIn("Ver historial", remote)

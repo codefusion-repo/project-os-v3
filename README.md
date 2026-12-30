@@ -1,6 +1,6 @@
 # Luchtar by CodeFusion
 
-**Prepara tu entorno de desarrollo, compila y prueba tus proyectos desde una sola consola.** Luchtar configura Ubuntu en Windows mediante WSL2. Puedes empezar sin ChatGPT.
+**Prepara tu entorno de desarrollo, compila y prueba tus proyectos desde una sola consola.** Luchtar configura Ubuntu en Windows mediante WSL2. Abre Codex desde el menú o conecta ChatGPT desde el navegador.
 
 [Instalar](#instalar-y-actualizar) · [Configurar](#configuración-inicial) · [Probar](#primera-tarea) · [Ver ejemplos](https://luchtar.codefusion.cl/es/) · [Resolver un problema](#si-algo-falla)
 
@@ -35,7 +35,7 @@ luchtar
 
 1. **Elige Ubuntu.** Si falta WSL, sigue los avisos para habilitarlo. Para crear la distribución Luchtar necesitas WSL 2.4.10 o posterior. También puedes elegir una distribución dedicada de Ubuntu 24.04 LTS en WSL2.
 2. **Guarda el trabajo de todas tus distribuciones.** Revisa el plan y los reinicios antes de confirmar. Los cambios globales de red y recursos afectan a todo WSL2.
-3. **Abre el menú.** Si se solicita un reinicio, vuelve a ejecutar `luchtar` después. Ya puedes [comprobar tus herramientas](#primera-tarea).
+3. **Abre el menú.** Si se solicita un reinicio, vuelve a ejecutar `luchtar` después. Ya puedes [abrir Codex](#primera-tarea).
 
 Trabaja en el sistema de archivos de Linux. Por defecto, Ubuntu no monta automáticamente las unidades de Windows ni ejecuta sus programas directamente.
 
@@ -43,16 +43,16 @@ Trabaja en el sistema de archivos de Linux. Por defecto, Ubuntu no monta automá
 
 ## Configuración inicial
 
-- **Terminal.** Abre **Entorno y diagnóstico** para consultar el sistema. Añade solo lo que necesites desde **Integraciones**. Codex CLI es opcional.
-- **GitHub.** El conector de GitHub en ChatGPT permite trabajar en repositorios autorizados sin abrir la terminal de Ubuntu al agente.
-- **ChatGPT con Local Bridge.** Permite ejecutar tareas (Jobs) en Ubuntu. Al autorizarlo, el agente accede a los archivos, la red y las sesiones del usuario de Ubuntu. Usa una cuenta dedicada. Los resultados compartidos con ChatGPT salen del entorno local.
+**Elige cómo trabajar con un agente.** Puedes abrir [Codex desde el menú](#primera-tarea) sin configurar Local Bridge o [conectar ChatGPT](#conectar-con-chatgpt) para trabajar desde el navegador. Ambos pueden usar Project OS. Los datos que envíes a un modelo en la nube salen del equipo.
+
+**Para revisar herramientas sin iniciar sesión**, abre **Entorno y diagnóstico → SDKs y herramientas de build**. Si `node` figura **en PATH**, Ubuntu lo encuentra. Consulta la versión en **Integraciones → Herramientas de compilación → Node.js / npm / npx → Verificar**. Si falta, elige **Configurar**.
 
 ### Conectar con ChatGPT
 
-Esta conexión es opcional. Requiere ChatGPT web con permiso para servidores MCP personalizados, una organización en OpenAI Platform, WorkOS con AuthKit y Connect, y salida HTTPS desde WSL.
-
 <details>
-<summary>Configurar la conexión una vez para todos los proyectos</summary>
+<summary>Opcional · Configurar Local Bridge para ChatGPT y probar un Job</summary>
+
+Para ejecutar tareas desde ChatGPT en Ubuntu, configura **Local Bridge** una sola vez. Necesitas ChatGPT web con permiso para servidores MCP personalizados, una organización en OpenAI Platform, WorkOS con AuthKit y Connect, y salida HTTPS desde WSL. El agente podrá usar los archivos, la red y las sesiones del usuario de Ubuntu. Usa una cuenta dedicada. El conector de GitHub por sí solo permite trabajar con repositorios autorizados en GitHub.
 
 1. En [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), asocia el túnel al espacio de ChatGPT. Para crearlo o editarlo necesitas **Tunnels Read + Manage**. Guarda la URL exacta `https://api.openai.com/v1/mcp/ID_DEL_TUNEL` sin barra final.
 2. Crea una [clave restringida](https://platform.openai.com/settings/organization/api-keys) con **Tunnels Read + Use**. Quien selecciona o ejecuta el túnel también necesita ese permiso. Nunca envíes la clave al chat.
@@ -62,6 +62,14 @@ Esta conexión es opcional. Requiere ChatGPT web con permiso para servidores MCP
 
 [Guía del túnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [Permisos](https://github.com/openai/tunnel-client/blob/master/docs/permissions.md) · [AuthKit MCP](https://workos.com/docs/authkit/mcp) · [Complementos privados](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 
+### Probar un Job desde ChatGPT
+
+En ChatGPT, selecciona el complemento de Luchtar con `@`. Si usas otra cuenta de Ubuntu, cambia la carpeta del ejemplo.
+
+> Ejecuta un único Job con `pwd` en `/home/projectos`. Devuélveme el identificador, la carpeta, el código de salida y el estado de limpieza. No modifiques archivos.
+
+Abre el Job en **Job Monitor**. Si ya terminó, busca en **Ver historial**. En **stdout** debe aparecer la carpeta elegida. En **Resultado y eventos** comprueba el código `0` y la limpieza confirmada. Si falla, consulta **stderr**.
+
 ### Conectar otras cuentas al mismo Bridge
 
 Todas comparten el usuario de WorkOS, el terminal, las sesiones, la cola y el historial. Para cada cuenta, usa un túnel propio y añade su URL a WorkOS sin quitar la anterior. Espera a que terminen los Jobs y el mantenimiento antes de elegir **Integraciones → Local Bridge → Agregar túnel**. La parada afecta a todos los túneles hasta que los reinicies. Repite la autorización y comprueba cada conexión por separado.
@@ -70,15 +78,11 @@ Todas comparten el usuario de WorkOS, el terminal, las sesiones, la cola y el hi
 
 ## Primera tarea
 
-**Sin conectar cuentas**, abre **Entorno y diagnóstico → SDKs y herramientas de build**. Busca `node`. Si aparece **en PATH**, Ubuntu encuentra el comando. Para consultar la versión, usa **Integraciones → Herramientas de compilación → Node.js / npm / npx → Verificar**. Si falta, selecciona **Configurar** y vuelve a verificar.
+En el menú principal, elige **Abrir Codex**. Selecciona tu proyecto, elige otra carpeta de Ubuntu o abre `~/MiProyecto` para empezar desde cero. Si falta la CLI, revisa la instalación que propone Luchtar. [Inicia sesión en Codex](https://developers.openai.com/codex/cli/) si te lo pide. Puedes escribir directamente en esa terminal.
 
-### Probar un Job desde ChatGPT
+> Ejecuta `luchtar --methodology` y aplica Project OS. Confirma la revisión y la carpeta actual. Comprueba si tengo Git y Node.js e indica qué versiones encontraste. No cambies archivos ni instales nada.
 
-Selecciona el complemento con `@`. Si usas otra cuenta de Ubuntu, cambia la carpeta del ejemplo.
-
-> Ejecuta un único Job con `pwd` en `/home/projectos`. Devuélveme el identificador, la carpeta, el código de salida y el estado de limpieza. No modifiques archivos.
-
-Abre el Job en **Job Monitor**. Si ya terminó, busca en **Ver historial**. En **stdout** debe aparecer la carpeta elegida. En **Resultado y eventos** comprueba el código `0` y la limpieza confirmada. Si falla, consulta **stderr**.
+Comprueba que la carpeta coincida con la elegida. Al salir de Codex vuelves al menú. Para que el agente consulte la metodología en futuras sesiones, incorpora la [entrada de terminal](adapters/terminal-agent.md) al `AGENTS.md` del proyecto y conserva sus instrucciones propias.
 
 ## Proyectos y memoria
 
@@ -103,9 +107,15 @@ Abre **Integraciones** para conectar una cuenta. Entra en **Herramientas de comp
 | Desarrollo | Node.js / npm / npx, Flutter / Dart, Unity CLI |
 | Android | Java JDK, Android SDK, Gradle, ADB, Google Play mediante Google Cloud CLI |
 
-Usa cuentas dedicadas y los campos ocultos del proveedor. En Git y GitHub, **Agregar cuenta** autoriza GitHub CLI y **Editar autor Git** configura los commits. Activa Codex autónomo solo si aceptas que actúe sin confirmación con los permisos del usuario de Ubuntu.
+Usa cuentas dedicadas y los campos ocultos del proveedor. En Git y GitHub, **Agregar cuenta** autoriza GitHub CLI y **Editar autor Git** configura los commits. **Abrir Codex** respeta los permisos actuales. **Integraciones → Codex → Configurar** también ofrece activar el modo autónomo. Acéptalo solo si permites ejecutar tareas sin confirmación con acceso completo como usuario de Ubuntu.
 
 Si se necesitan paquetes de Ubuntu, revisa el plan y confirma en Windows. Vuelve a **Configurar** en la TUI. Nunca introduzcas allí una contraseña administrativa.
+
+### Desplegar una web
+
+Conecta tu cuenta en **Integraciones**. Puedes usar Vercel, Netlify, Firebase Hosting o Cloudflare Workers. Antes de autorizar el despliegue, recuerda que la vista previa puede ser pública.
+
+> Verifica la cuenta y el sitio en el proveedor que conecté. Ejecuta las pruebas y prepara una vista previa. Comprueba que la página cargue y pásame el enlace. Espera mi autorización para publicar en producción.
 
 ### Pruebas internas en Google Play
 
@@ -129,7 +139,7 @@ Cerrar la consola mantiene el acceso autorizado. Mientras el Bridge siga activo 
 
 ## QA Android asistido
 
-**Tú usas la app o juegas.** Luchtar QA graba vídeo sin audio y registros sincronizados sin modificar la app instalada. El agente puede revisar ambos. Para una imagen puntual pide `observe`.
+**Tú usas la app o juegas.** Revisa si hay texto cortado, controles superpuestos o cambios inesperados en pantalla. Luchtar QA graba vídeo sin audio y registros sincronizados sin modificar la app instalada. El agente puede revisar ambos. Para una imagen puntual pide `observe`.
 
 ### Preparar un dispositivo
 
