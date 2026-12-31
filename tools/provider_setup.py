@@ -49,6 +49,13 @@ LAUNCHER_NAME = "luchtar"
 
 def native_environment(args):
     tool = Path(args[0]).name
+    if tool in {"claude", "agy"}:
+        # Keep the native login and the project binding, never import another provider's secrets.
+        allowed = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "TZ",
+                   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                   "GH_CONFIG_DIR", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME",
+                   "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING"}
+        return {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LC_")}
     if tool == "vercel":
         env = installer_environment(Path.home())
         if "--global-config" in args:
@@ -335,6 +342,12 @@ NATIVE = {
                    "apt": "gh"},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
               "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex"},
+    "Claude Code": {"tool": "claude", "verify": ("claude", "auth", "status"),
+                    "login": ("claude", "auth", "login"), "logout": ("claude", "auth", "logout"),
+                    "installer": "https://claude.ai/install.sh"},
+    "Antigravity CLI": {"tool": "agy", "verify": ("agy", "--no-server", "login", "--status"),
+                        "login": ("agy", "login", "--no-browser"), "logout": ("agy", "logout"),
+                        "installer": "https://antigravity.google/cli/install.sh"},
     "Supabase": {"tool": "supabase", "release": "supabase"},
     "Vercel": {"tool": "vercel", "package": "vercel"},
     "Cloudflare": {"tool": "wrangler", "package": "wrangler"},
@@ -356,7 +369,8 @@ NATIVE = {
 }
 
 # Administrative navigation only. The terminal can use any native tool.
-INTEGRATIONS = ("Git y GitHub", "Codex", "Local Bridge", "Infisical", "Resend",
+TERMINAL_AGENTS = ("Claude Code", "Antigravity CLI")
+INTEGRATIONS = ("Git y GitHub", "Codex", *TERMINAL_AGENTS, "Local Bridge", "Infisical", "Resend",
                 "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Sentry",
                 "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Google Play", "ADB")
 
@@ -369,6 +383,12 @@ PROVIDER_GUIDANCE = {
     "Codex": (
         "Configurar prepara la ejecución autónoma en WSL dedicado antes del login opcional.",
         "Verificar consulta la sesión. Comprueba permisos efectivos, modelo y esfuerzo en cada Job."),
+    "Claude Code": (
+        "Inicia sesión con tu cuenta de Anthropic en el flujo oficial de Claude Code.",
+        "El plan gratuito de Claude no incluye acceso a Claude Code."),
+    "Antigravity CLI": (
+        "Abre el enlace de Google y pega el código únicamente en la terminal de Antigravity.",
+        "La cuota depende de tu cuenta y del modelo. Consulta /usage dentro de la CLI."),
     "Local Bridge": (
         "Prepara AuthKit y el usuario dedicado en WorkOS Connect; habilita CIMD.",
         "Resource Indicator: URL MCP pública exacta del conector. Clave runtime del túnel: Read + Use.",
@@ -3289,6 +3309,16 @@ def disconnect_oci(ui, profile="DEFAULT", snapshots=None):
     return True
 
 
+def agent_session(provider, run):
+    code, output = run(list(provider["verify"]))
+    if code or provider["tool"] == "agy":
+        return code == 0
+    try:
+        return json.loads(output).get("loggedIn") is True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 def native_session_state(name, provider):
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify", "Cloudflare"}:
         return "Consulta el acceso nativo con Verificar."
@@ -3710,7 +3740,11 @@ def integration_verify(root, name):
     scope = "authentication_or_native_access"
     details = {}
     try:
-        if name == "Sentry":
+        if name in TERMINAL_AGENTS:
+            scope = "native_session_only"
+            if agent_session(NATIVE[name], lambda args: probe(args, cwd="/")):
+                state = "verified"
+        elif name == "Sentry":
             scope = "local_sessions_only"
             accounts = sentry_accounts()
             if accounts is not None:
@@ -5425,6 +5459,11 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
                         "not_authenticated": "No hay sesión de usuario vigente.",
                         "unconfirmed": "Autenticación sin confirmar para el método seleccionado."}[state]])
         return state == "verified"
+    if name in TERMINAL_AGENTS:
+        ok = agent_session(provider, run)
+        ui.show(name, ["Sesión nativa verificada. Comprueba cuota y permisos antes de delegar." if ok else
+                       "Sesión sin confirmar. Inicia sesión y verifica el acceso en Ubuntu."])
+        return ok
     ok = run(list(provider["verify"]))[0] == 0
     ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
                    "No se confirmó la sesión. Edita la configuración y revisa la conectividad."])
@@ -5953,6 +5992,41 @@ def installer_environment(home):
             "NO_COLOR": "1", "NO_UPDATE_NOTIFIER": "1", "CLOUDSDK_CORE_DISABLE_USAGE_REPORTING": "true"}
 
 
+def install_agent(name, provider, ui):
+    home = Path.home()
+    target = home / ".local/bin" / provider["tool"]
+    if (not os.getuid() or os.getuid() != os.geteuid() or not ubuntu()
+            or os.environ.get("LUCHTAR_CONSOLE") != "1" or not re.search("microsoft.*WSL2", platform.release(), re.I)):
+        ui.show(name, ["Abre Luchtar desde Windows con la cuenta operativa de Ubuntu WSL2."])
+        return False
+    url = provider["installer"]
+    if not ui.confirm("Instalar " + name, [
+            f"Descargar y ejecutar con Bash el instalador oficial de {url}",
+            "Instalación en tu cuenta de Ubuntu sin sudo. Puede actualizar el perfil de shell y el propio agente.",
+            "El inicio de sesión y la autorización para ChatGPT son independientes."]):
+        return False
+    env = installer_environment(home)
+    env["PATH"] = "/usr/bin:/bin"
+    try:
+        with provider_lock():
+            if os.path.lexists(target) or not owned_directory(target.parent, create=True):
+                ui.show(name, ["Revisa ~/.local/bin. Se conserva la instalación existente."])
+                return False
+            # Fetch completely before invoking Bash. Neither stage runs in the user's checkout.
+            response = subprocess.run(
+                ["/usr/bin/curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+                 "--max-filesize", "262144", "--max-time", "45", url],
+                stdin=subprocess.DEVNULL, capture_output=True, cwd=home, env=env, timeout=50, check=True)
+            if not response.stdout.startswith(b"#!/bin/bash") or len(response.stdout) > 262144:
+                raise ValueError()
+            subprocess.run(["/bin/bash"], input=response.stdout, cwd=home, env=env, check=True, timeout=300)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        ui.show(name, ["Instalación sin confirmar. Comprueba la conexión y la versión antes de reintentar."])
+        return False
+    activate_native_paths()
+    return True
+
+
 def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
     if status is None:
         status = native_detect(provider, run=run, which=which)
@@ -5969,6 +6043,15 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
                 return False
             activate_native_paths()
             status = native_detect(provider, run=run, which=which)
+    if name in TERMINAL_AGENTS:
+        if status == "Ausente":
+            if not install_agent(name, provider, ui):
+                return False
+            status = native_detect(provider, run=run, which=which)
+        if status != "Instalado":
+            ui.show(name, ["No se confirmó una versión utilizable en el PATH de Ubuntu."])
+            return False
+        return True
     ui.show(name, [status])
     if status == "Ausente":
         package = provider.get("apt")

@@ -94,6 +94,19 @@ class MemoryScopeTests(unittest.TestCase):
         change.assert_not_called()
         self.assertEqual(before, self.jobs.db.read_bytes())
 
+    def test_job_scope_reports_membership_without_decisions_or_binding(self):
+        self.write(self.front)
+        access = self.chat(self.ref)
+        web = self.checkout("web", "git@github.com:Team/Frontend.git")
+        args = SimpleNamespace(operation="scope", repository=None)
+        with chdir(web), patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "fixture",
+                                                 "LUCHTAR_MEMORY_BINDING": access.binding}):
+            self.assertEqual(admin.project_memory(args, "alice", self.root),
+                             {**access.describe(), "revision": access.revision})
+            self.register([WEB])
+            with self.assertRaisesRegex(ValueError, "MEMORY_PROJECT_REQUIRED"):
+                admin.project_memory(args, "alice", self.root)
+
     def test_checkout_overrides_neither_repository_nor_git_environment(self):
         web = self.checkout("web", "git@github.com:Team/Frontend.git")
         back = self.checkout("api", "https://github.com/team/backend.git")

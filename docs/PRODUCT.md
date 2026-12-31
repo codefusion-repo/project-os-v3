@@ -6,7 +6,7 @@
 
 ## Superficies y estado
 
-Solo Windows confirma las operaciones administrativas. En Ubuntu, la consola gestiona una distribución por ruta. [Local Bridge](../local-bridge/README.md) y Codex ejecutan tareas con el usuario operativo de Linux. El conector de GitHub tiene permisos propios.
+Solo Windows confirma las operaciones administrativas. En Ubuntu, la consola gestiona una distribución por ruta. [Local Bridge](../local-bridge/README.md) y los agentes de terminal ejecutan tareas con el usuario operativo de Linux. El conector de GitHub tiene permisos propios.
 
 En el WSL dedicado selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center, OCI varios perfiles de firma API y Google Cloud y Firebase varias cuentas nativas con selección de proyecto por operación. Supabase, Vercel y Netlify admiten sesiones de CLI aisladas por cuenta. Cloudflare separa los API tokens de Workers por ID de cuenta. Las credenciales de servicio permanecen separadas de las sesiones del operador.
 
@@ -24,9 +24,15 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 `luchtar integrations --verify PROVEEDOR` ejecuta el verificador anunciado por el inventario. Puede consultar al proveedor. Para Local Bridge solo observa la unidad y el mantenimiento. Para Google Drive no realiza entregas. Verifica por separado el permiso del recurso.
 
-### Guías compartidas entre Browser Chat y Codex
+### Agentes de terminal
 
-[Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define la selección para ambos agentes. La [guía de uso](../README.md#guías-oficiales) reúne la oferta por proveedor, la instalación y un ejemplo reproducible. No hace falta actualizar los adaptadores al cambiar el catálogo.
+La [apertura interactiva](../README.md#empezar-con-claude-code-o-antigravity-cli) comparte selector de carpeta, revisión y adaptador. `tools/terminal_agents.py` construye los argumentos nativos. Cada agente conserva su sesión. En Claude Code y Antigravity CLI, el verificador distingue la sesión de la cuota y de la autorización autónoma.
+
+Para [delegar con el Bridge](../local-bridge/README.md#metodología-común-y-continuidad-de-ejecución), la consola guarda por herramienta los proyectos autorizados, su revisión y sus repositorios en un archivo privado bajo `~/.config/project-os/delegations`. El Job consulta solo el ámbito vigente antes de iniciar la CLI. La lectura de decisiones sigue la ruta normal de memoria del proyecto. Al cambiar la sesión o actualizar desde la consola, se retiran los permisos de esa CLI. Ante un cambio de cuenta externo, revoca y renueva los permisos antes de delegar.
+
+### Guías compartidas entre Browser Chat y los agentes de terminal
+
+[Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define la selección para todos los agentes. La [guía de uso](../README.md#guías-oficiales) reúne la oferta por proveedor, la instalación y un ejemplo reproducible. No hace falta actualizar los adaptadores al cambiar el catálogo.
 
 [El catálogo](../tools/official_skills.py) fija el origen, la revisión y la huella de cada conjunto de hasta 64 documentos Markdown. El [gestor](../tools/provider_skills.py) verifica los archivos antes de sustituir una guía. Solo instala requisitos que falten y que se hayan confirmado. Conserva las copias externas y los cambios locales.
 
@@ -314,7 +320,7 @@ Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observ
 
 ### Vinculación y CLI
 
-El [alta del proyecto](../README.md#proyectos-y-memoria) vincula los repositorios a un historial por operador. Codex CLI lo usa localmente. Al configurar Local Bridge, la copia del historial requiere confirmación y se emite una referencia privada para ChatGPT. Los informes de ejecución quedan en GitHub.
+El [alta del proyecto](../README.md#proyectos-y-memoria) vincula los repositorios a un historial por operador. Los agentes de terminal lo usan localmente. Al configurar Local Bridge, la copia del historial requiere confirmación y se emite una referencia privada para ChatGPT. Los informes de ejecución quedan en GitHub.
 
 La búsqueda local es acotada. Excluye la instalación central y admite el checkout de desarrollo de Luchtar. Las rutas privadas de la lista anterior sirven para localizar repositorios, incluso si quedaron fuera de la búsqueda. Luchtar conserva esa lista sin modificarla. Detectar un repositorio no activa la memoria ni concede acceso.
 

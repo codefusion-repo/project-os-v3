@@ -441,6 +441,8 @@ def project_memory(args, actor, state, maintenance=None):
         return _memory_project(args, jobs, actor, change)
 
     access = memory.Scope.terminal(jobs, actor, args.repository)
+    if args.operation == "scope":
+        return {**access.describe(), "revision": access.revision}
     if args.operation == "read":
         options = {key: getattr(args, key) for key in ("query", "depth", "max_tokens", "expand")
                    if getattr(args, key) is not None}
@@ -530,7 +532,8 @@ def main():
     read = memory.add_parser("read")
     suggest = memory.add_parser("suggest", help="Preview selected fragments from JSON stdin")
     write = memory.add_parser("write", help="Read one decision or handoff from JSON stdin")
-    for operation in (read, suggest, write):
+    scope = memory.add_parser("scope", help="Check bound project membership without reading decisions")
+    for operation in (read, suggest, write, scope):
         operation.add_argument("repository", nargs="?", help="Optional assertion against the checkout origin")
     memory.add_parser("projects", help="List local projects without their private references")
     bind = memory.add_parser("bind", help="Set verified checkouts or recover a project's Browser Chat reference")

@@ -288,7 +288,11 @@ class ProviderSkills(unittest.TestCase):
 
     def test_offers_track_the_inventory_and_distinguish_play(self):
         inventory = tools.integration_inventory(Path.home())["integrations"]
-        self.assertEqual(set(inventory) - {"Local Bridge"}, set(self.catalog))
+        # These integrations share installed guides but have no curated collection of their own.
+        self.assertEqual(set(inventory) - {"Local Bridge", "Claude Code", "Antigravity CLI"}, set(self.catalog))
+        for agent in tools.TERMINAL_AGENTS:
+            self.assertIn(agent, inventory)
+            self.assertEqual(skills.offer(agent), "Consultar disponibilidad")
         offers = [g for group in self.catalog.values() for g in group]
         self.assertEqual(len(offers), len({g.name for g in offers}))
         self.assertLessEqual(len(offers), tools.MAX_SKILLS)

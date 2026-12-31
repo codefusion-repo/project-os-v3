@@ -988,7 +988,7 @@ def main(argv=None):
             print(str(exc), file=sys.stderr)
             return 2
     if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "supabase", "vercel", "sentry", "netlify", "cloudflare",
-                            "infisical", "integrations", "skills", "github", "drive", "resend"):
+                            "infisical", "integrations", "skills", "github", "drive", "resend", "delegate"):
         revision = project_local.managed_revision(ROOT, clean=True)
         if not revision:
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
@@ -998,6 +998,8 @@ def main(argv=None):
         if argv[0] == "skills":
             return show_skills(provider, argv[1:])
         provider.activate_native_paths(ROOT)
+        if argv[0] == "delegate":
+            return load_tool("terminal_agents").delegate(argv[1:], provider, project_local, ROOT, revision)
         if argv[0] in ("drive", "resend"):
             module = "drive_delivery" if argv[0] == "drive" else "resend"
             return subprocess.call([*provider.local_source_command(

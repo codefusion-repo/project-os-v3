@@ -452,4 +452,19 @@ Si el aviso devuelve HTTP 403 con `sender_domain_not_verified`, comprueba el dom
 
 ## Metodología común y continuidad de ejecución
 
-El [punto de entrada de Browser Chat](../adapters/browser-chat.md) recupera [Project OS](../PROJECT_OS.md). Git, builds y Codex comparten el terminal general.
+El [punto de entrada de Browser Chat](../adapters/browser-chat.md) recupera [Project OS](../PROJECT_OS.md). Git, builds y los agentes comparten el terminal general.
+
+Para Claude Code o Antigravity CLI, prepara el [permiso por proyecto](../README.md#delegar-desde-chatgpt). En la conversación vinculada, usa `submit_terminal_job` con `cwd` en la raíz del checkout, una clave de solicitud única y estos argumentos. Sustituye las revisiones por SHA completos y elige la CLI y el modelo exactos autorizados.
+
+```json
+{
+  "command": ["luchtar", "delegate", "agy", "--revision", "SHA_INSTALADO", "--base", "SHA_HEAD", "--model", "gemini-helium-medium", "--effort", "medium"],
+  "stdin": "{\"objective\":\"Revisar el cambio\",\"constraints\":\"Solo lectura\",\"criteria\":\"Identificar regresiones\",\"evidence\":\"Pruebas locales superadas\"}"
+}
+```
+
+Para Claude usa `claude` y el identificador completo del modelo. El lanzador comprueba `luchtar memory scope` con el vínculo del Job y la autorización para esa CLI y ese proyecto. El encargo viaja por stdin. La CLI recibe el adaptador y puede consultar la metodología, la memoria, las guías y las integraciones. Se permiten ediciones en el proyecto. Las restricciones escritas en el encargo no crean un aislamiento del sistema operativo.
+
+- En [Antigravity CLI](https://antigravity.google/docs/cli/headless/) 1.6.7 se comprueban el catálogo, `/effort` previo, el modelo de inicio, el directorio y `request-review`. La sesión usa `accept-edits`. La variante observada no prueba el esfuerzo efectivo por separado.
+- En [Claude Code](https://code.claude.com/docs/es/cli-reference) el contrato simulado usa `acceptEdits`, sin respuestas automáticas a solicitudes de permiso. Se rechazan errores y denegaciones aunque el subtipo indique éxito. Falta validación con una cuenta habilitada.
+- Revisa stdout, stderr y el resultado en el mismo Job. `observed_effort: null` indica que el esfuerzo del turno no se pudo observar. Confirma el resultado contra los archivos y criterios. Ante un timeout, recupera el ID con la misma clave y entrada, consulta el estado y pagina la evidencia. Tras cancelar, verifica la limpieza y reconcilia los cambios antes de un nuevo intento. No sustituyas agente, modelo ni permisos.

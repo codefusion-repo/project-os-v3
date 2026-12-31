@@ -1498,7 +1498,7 @@ class ProductionAdministration(unittest.TestCase):
 
     @patch.object(setup, "prepare_codex", return_value=True)
     def test_catalog_and_native_sessions(self, prepare):
-        self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
+        self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Claude Code", "Antigravity CLI", "Local Bridge",
             "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Sentry",
             "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Google Play", "ADB"})
         self.assertEqual(setup.NATIVE["Infisical"]["verify"], ("infisical", "login", "status"))
@@ -2644,7 +2644,7 @@ class OpenCodex(unittest.TestCase):
         with patch.dict(os.environ):
             setup.use_service_environment(run=lambda _: (0, json.dumps({"type": "as", "data": manager})))
             setup.activate_native_paths(self.admin.root)
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
             launched = self.launch.call_args.kwargs["env"]
             self.assertEqual(launched["PATH"], os.environ["PATH"])
             self.assertEqual({name: launched.get(name) for name in sessions}, sessions)
@@ -2693,7 +2693,7 @@ class OpenCodex(unittest.TestCase):
             (config / "configstore" / name).touch(mode=0o600)
         self.ui.menu.return_value = "start"
         with patch.dict(os.environ, XDG_CONFIG_HOME=str(config), SENTRY_CONFIG_DIR=""):
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
             command = self.launch.call_args.args[0]
             roots, = [arg.partition("=")[2] for arg in command if arg.startswith("sandbox_workspace_write.writable_roots=")]
             self.assertCountEqual(json.loads(roots), [str(config / name) for name in names])
@@ -2705,7 +2705,7 @@ class OpenCodex(unittest.TestCase):
             (config / "netlify").rmdir()
             (config / "netlify").symlink_to(config / "gh")
             (config / "gcloud" / ".git").mkdir()
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
             self.assertFalse(any("writable_roots" in arg for arg in self.launch.call_args.args[0]))
 
     def test_no_provider_roots_for_missing_clients_or_redirected_configuration(self):
@@ -2722,11 +2722,11 @@ class OpenCodex(unittest.TestCase):
     def test_unverified_or_empty_adapter_never_starts_a_bare_session(self):
         self.ui.menu.return_value = "start"
         self.revision.return_value = None
-        self.admin.open_codex()
+        self.admin.open_agent("Codex")
         self.document.assert_not_called()
         self.revision.return_value = "b" * 40
         self.document.return_value = " "
-        self.admin.open_codex()
+        self.admin.open_agent("Codex")
         self.launch.assert_not_called()
         self.assertIn("Terminal Agent", self.ui.show.call_args.args[1][0])
 
@@ -2737,7 +2737,7 @@ class OpenCodex(unittest.TestCase):
         self.ui.menu.side_effect = ["org/app", "manual"]
         self.ui.entry.return_value = str(folder)
         for _ in range(2):
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
             self.assertEqual(self.launch.call_args.kwargs["cwd"], folder)
         self.assertEqual(self.launch.call_count, 2)
 
@@ -2745,7 +2745,7 @@ class OpenCodex(unittest.TestCase):
         self.ui.menu.side_effect = [None, "back", "manual", "manual", "manual"]
         self.ui.entry.side_effect = ["", str(self.home / "missing"), str(self.admin.root)]
         for _ in range(5):
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
         self.launch.assert_not_called()
         self.assertEqual(self.ui.show.call_count, 2)
 
@@ -2753,11 +2753,11 @@ class OpenCodex(unittest.TestCase):
         self.ui.menu.return_value = "start"
         with patch.object(tui.shutil, "which", return_value=None), \
                 patch.object(setup, "prepare_native_tool", return_value=False) as install:
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
         install.assert_called_once()
         self.launch.assert_not_called()
         self.launch.return_value = 1
-        self.admin.open_codex()
+        self.admin.open_agent("Codex")
         self.launch.assert_called_once()
         self.assertIn("Verificar", self.ui.show.call_args.args[1][0])
 
@@ -2779,7 +2779,7 @@ class VisualPresentation(unittest.TestCase):
         first, second = ui.menu.call_args_list
         self.assertEqual(first.args[0], "Menú principal")
         self.assertEqual([key for key, _ in first.args[1]],
-                         ["codex", "projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
+                         ["codex", "claude", "agy", "projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
         self.assertTrue(all(" — " in label for _, label in first.args[1]))
         self.assertEqual(dict(first.args[1])["projects"], "Proyectos — Gestionar la memoria de los agentes")
         self.assertEqual(first.kwargs["descriptions"], [
