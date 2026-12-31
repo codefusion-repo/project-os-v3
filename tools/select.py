@@ -228,9 +228,24 @@ def verified_methodology():
     return SOURCE_VERSION, methodology()
 
 
+def methodology_reader():
+    # Like select.py, the reader belongs to the verified kit. A restored Bridge
+    # receipt may select a different revision for the Markdown itself.
+    from types import ModuleType
+
+    installed = project_local.managed_revision(ROOT)
+    if not installed:
+        raise InputError("No se pudo verificar el lector de metodología.")
+    relative = "local-bridge/src/project_os_bridge/methodology_store.py"
+    source = project_local.git_document(ROOT, installed, relative, isolated=True)
+    module = ModuleType("methodology_store")
+    exec(compile(source, relative, "exec"), module.__dict__)
+    return module
+
+
 def effective_methodology():
     revision, original = verified_methodology()
-    store = load_tool("methodology_store", relative="local-bridge/src/project_os_bridge/methodology_store.py")
+    store = methodology_reader()
     pin = os.environ.get(store.PIN) if "PROJECT_OS_JOB_EVIDENCE" in os.environ else None
     text, identity = store.effective(original, token=pin)
     header = f"PROJECT_OS.md @ {revision}"
