@@ -1089,7 +1089,7 @@ def main(argv=None):
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
     parser.epilog = (f'Inventario: {prog} integrations. Guías: {prog} skills [[--automatic] NOMBRE]. '
                      f'Agentes: Codex, Claude Code y Antigravity CLI. {prog} delegate {{codex,claude,agy}} --help. '
-                     f'AWS: {prog} aws --profile NOMBRE --verify. '
+                     f'AWS: {prog} aws --profile NOMBRE --verify [--bucket NOMBRE]. '
                      f'OCI: {prog} oci --profile NOMBRE --verify [--compartment-id OCID]. '
                      f'Infisical: {prog} infisical --accounts | --verify user | [--account NOMBRE] --verify machine '
                      f'[--projectId ID --env ENTORNO --path RUTA]. '

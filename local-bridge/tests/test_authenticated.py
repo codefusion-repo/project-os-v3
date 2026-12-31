@@ -799,7 +799,8 @@ class AuthTests(unittest.TestCase):
         # Local admission precedes any MCP session. No user account or tunnel is required in the test.
         with patch.dict(os.environ, {"HOME": str(self.root), "PATH": "/usr/bin:/bin"}, clear=True):
             root = Path.home() / ".project-os-bridge"
-            first = local("submit", "--cwd", str(folder), "--key", "from-terminal", "--", "/bin/echo", "alpha")
+            first = local("submit", "--cwd", str(folder), "--key", "from-terminal", "--agent", "codex",
+                          "--", "/bin/echo", "alpha")
             ident = first["job_id"]
             with TestClient(build_http_app(self.verifier, jobs, limit=20)) as client:
                 self.assertEqual(call("get_job_status", job_id=ident)["state"], "QUEUED")
@@ -808,6 +809,10 @@ class AuthTests(unittest.TestCase):
                 other = call("submit_terminal_job", cwd=str(folder), command=["/bin/echo", "beta"],
                              request_key="from-chat")["job_id"]
                 self.assertEqual({item["job_id"] for item in local("list")["jobs"]}, {ident, other})
+                filtered = call("list_jobs", filters={"origin": "local", "agent": "codex"})
+                self.assertEqual([row["job_id"] for row in filtered["jobs"]], [ident])
+                self.assertEqual(filtered["jobs"][0]["agent_source"], "declared")
+                self.assertEqual([row["job_id"] for row in local("list", "--origin", "chatgpt")["jobs"]], [other])
                 run_pending(Jobs(self.root), enabled=lambda: True)
                 run_pending(Jobs(self.root), enabled=lambda: True)
                 self.assertEqual(call("get_job_evidence", job_id=ident, stream="stdout")["log"]["text"], "alpha\n")

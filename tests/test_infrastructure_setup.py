@@ -864,6 +864,30 @@ else:
             run.assert_called_once()
             self.assertEqual(out.getvalue().strip(), "AWS_STS_IDENTITY_VERIFIED")
 
+    def test_aws_bucket_check_pins_owner_after_sts_and_never_prints_native_output(self):
+        self.aws_pair()
+        args = ["--profile", "qa", "--verify", "--bucket"]
+        identity = result('{"Account":"111111111111",'
+                          '"Arn":"arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Build_abc/user"}')
+        denied = subprocess.CompletedProcess([], 254, "", "Forbidden private-marker")
+        with patch.object(subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()):
+            for bucket in ("", "--help", "demo/path", "demo--x-s3", "bad..name"):
+                self.assertEqual(setup.aws_command(args + [bucket]), 2)
+            run.assert_not_called()
+            run.return_value = result('{"Account":"000000000000","Arn":"wrong"}')
+            self.assertEqual(setup.aws_command(args + ["demo-bucket"]), 1)
+            run.assert_called_once()
+        for response, expected in ((result("private-marker"), 0), (denied, 1)):
+            with (patch.object(subprocess, "run", side_effect=[identity, response]) as run,
+                  contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
+                self.assertEqual(setup.aws_command(args + ["demo-bucket"]), expected)
+                session, resource = run.call_args_list
+                self.assertEqual(session.kwargs["env"], resource.kwargs["env"])
+                self.assertEqual(resource.args[0], ["aws", "s3api", "head-bucket", "--profile", "qa",
+                                                    "--bucket", "demo-bucket", "--expected-bucket-owner", "111111111111"])
+                self.assertNotIn("private-marker", out.getvalue() + err.getvalue())
+                self.assertEqual(out.getvalue().strip(), "AWS_BUCKET_VERIFIED" if not expected else "")
+
     def test_aws_launcher_blocks_redirects_missing_mismatch_and_stale_config(self):
         cfg, default, named = self.aws_pair()
         arn = "arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Build_abc/user"

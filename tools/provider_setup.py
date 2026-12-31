@@ -2905,12 +2905,18 @@ def aws_command(args):
     profile = args[1] if args[:1] == ["--profile"] and len(args) >= 3 else ""
     operation = args[2:]
     verify = operation == ["--verify"]
+    bucket = operation[2] if len(operation) == 3 and operation[:2] == ["--verify", "--bucket"] else None
+    if bucket is not None:
+        # Only ordinary bucket names. No access point aliases, ARNs or directory buckets.
+        verify = (re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) is not None
+                  and ".." not in bucket and not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", bucket)
+                  and not bucket.endswith(("--x-s3", "-s3alias", "--ol-s3", ".mrap", "--table-s3")))
     api = (len(operation) in (2, 4)
            and all(re.fullmatch("[a-z][a-z0-9-]*", word) for word in operation[:2])
            and operation[0] not in {"configure", "login", "logout", "sso", "sso-oidc", "history"}
            and (len(operation) == 2 or (operation[2] == "--cli-input-json" and operation[3].startswith("{"))))
     if not aws_profile_name(profile) or not (verify or api):
-        print("Uso: luchtar aws --profile NOMBRE --verify | SERVICIO OPERACIÓN [--cli-input-json OBJETO]",
+        print("Uso: luchtar aws --profile NOMBRE --verify [--bucket NOMBRE] | SERVICIO OPERACIÓN [--cli-input-json OBJETO]",
               file=sys.stderr)
         return 2
     directory = Path.home() / ".aws"
@@ -2932,6 +2938,15 @@ def aws_command(args):
             if reason or not native_ini_unchanged(snapshots):
                 print("AWS: " + (reason or "configuración modificada durante la verificación"), file=sys.stderr)
                 return 1
+            if bucket is not None:
+                code, _, error = cloud_probe(
+                    ["aws", "s3api", "head-bucket", "--profile", profile, "--bucket", bucket,
+                     "--expected-bucket-owner", settings["sso_account_id"]], env=env, timeout=20)
+                if code or not native_ini_unchanged(snapshots):
+                    print("AWS: " + (error or "acceso al bucket sin confirmar"), file=sys.stderr)
+                    return 1
+                print("AWS_BUCKET_VERIFIED")
+                return 0
             if verify:
                 print("AWS_STS_IDENTITY_VERIFIED")
                 return 0
@@ -3624,6 +3639,7 @@ def resource_check(name, methods):
         "Netlify": ("site", NETLIFY_VERIFY),
         "Google Drive": ("folder_capability", "drive verify --owner PERMISSION_ID --folder ID"),
         "Resend": ("sender_domain", "resend verify --domain-id ID"),
+        "AWS CLI v2": ("bucket", "aws --profile NOMBRE --verify --bucket NOMBRE"),
         "OCI CLI": ("compartment", "oci --profile NOMBRE --verify --compartment-id OCID"),
         "ADB": ("transport", "integrations --adb SERIAL TRANSPORT_ID"),
     }
@@ -3631,7 +3647,7 @@ def resource_check(name, methods):
         scope, command = special[name]
         return {"scope": scope, "command": f"{launcher} {command}"}
     for field, scope in (("verify_project", "project"), ("verify_target", "environment_path"),
-                         ("verify_track", "track"), ("verify_profile", "profile_identity")):
+                         ("verify_track", "track")):
         if field in methods[0]:
             return {"scope": scope, "command": methods[0][field]}
 

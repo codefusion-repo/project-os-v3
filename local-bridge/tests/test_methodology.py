@@ -175,9 +175,13 @@ class MethodologyTests(unittest.TestCase):
                 result = invoke(*common)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("Versión de Project OS:** " + bridge["methodology_revision"], result.stdout)
-                terminal = invoke("--methodology")
-                self.assertEqual(terminal.returncode, 0, terminal.stderr)
-                self.assertEqual(terminal.stdout, f"PROJECT_OS.md @ {revision}\n" + bridge["documents"][0]["content"])
+                document, = bridge["documents"]
+                self.assertEqual(document["blob_sha"], self.git(self.kit, "rev-parse", revision + ":PROJECT_OS.md"))
+                for agent in ("codex", "claude", "agy"):
+                    with self.subTest(agent=agent), patch.dict(os.environ, LUCHTAR_TERMINAL_AGENT=agent):
+                        terminal = invoke("--methodology")
+                        self.assertEqual(terminal.returncode, 0, terminal.stderr)
+                        self.assertEqual(terminal.stdout, f"PROJECT_OS.md @ {revision}\n" + document["content"])
                 adopt = invoke("--adopt", "--repo", "example/demo", "--target-version", revision)
                 self.assertEqual(adopt.returncode, 0, adopt.stderr)
                 self.assertNotEqual(invoke("--adopt", "--target-version", "0" * 40).returncode, 0)

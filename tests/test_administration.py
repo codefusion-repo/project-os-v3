@@ -3310,6 +3310,8 @@ class IntegrationDiscovery(unittest.TestCase):
         checks = {k: v["resource_check"] for k, v in empty["integrations"].items() if "resource_check" in v}
         self.assertEqual(set(checks), set(setup.INTEGRATIONS) - {"Local Bridge", "Codex", *setup.TERMINAL_AGENTS})
         self.assertEqual(len(checks), 15)
+        self.assertIn("--verify --bucket ", checks["AWS CLI v2"]["command"])
+        self.assertNotIn("profile_identity", {check["scope"] for check in checks.values()})
         for check in checks.values():
             self.assertEqual(check["state"], "not_assessed")
             self.assertTrue(check["command"].startswith("luchtar "))
