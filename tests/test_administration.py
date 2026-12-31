@@ -1652,6 +1652,35 @@ class ProductionAdministration(unittest.TestCase):
         self.assertEqual(providers.bridge_query.call_args.args[2:], ("jobs", "--job", job["job_id"]))
 
 
+    def test_monitor_without_instance_can_filter_origin_and_agent(self):
+        ui = RecordingUI()
+        providers = Mock()
+        admin = tui.Administration(selector, providers, ui=ui)
+        admin.instance = ROOT / "unused-test-instance"
+        admin.admin_command = Mock(return_value=["verified"])
+        job = dict(job_id="a" * 32, type="terminal", label="test", state="SUCCEEDED", cwd="/demo",
+                   created_at="2026-12-08T00:00:00+00:00", started_at=None, agent="agy", origin="local",
+                   requested_model="gemini-medium", requested_effort="medium", observed_model="gemini-medium",
+                   preflight_effort="medium")
+        page = dict(jobs=[job], counts=dict(terminal={}, maintenance={}), running=0, unconfirmed=0,
+                    page=0, slots=7, total=1, more=False, states=dict(terminal=[], maintenance=[]))
+        providers.probe.return_value = (0, json.dumps(page))
+        choices = iter(["agent", "agy", "origin", "local", "back"])
+        def choose(title, options, **kwargs):
+            choice = next(choices)
+            if choice == "back":
+                _, rows = asyncio.run(kwargs["live"](lambda: None))
+                text = dict(rows)[("terminal", job["job_id"])]
+                self.assertIn("Observado gemini-medium / sin confirmar", text)
+                self.assertIn("Esfuerzo previo medium", text)
+            return choice
+        ui.menu = Mock(side_effect=choose)
+        admin.monitor()
+        providers.bridge_query.assert_not_called()
+        filters = json.loads(providers.probe.call_args.kwargs["input_text"])
+        self.assertEqual((filters["agent"], filters["origin"]), ("agy", "local"))
+        admin.admin_command.assert_called_once_with("jobs", "--snapshot", "--page", expected_local=True)
+
     def test_job_monitor_groups_repositories_by_project_even_when_named_all(self):
         ui, providers = Mock(), Mock()
         admin = tui.Administration(selector, providers, ui=ui)
@@ -3278,6 +3307,21 @@ class IntegrationDiscovery(unittest.TestCase):
         empty = collect()
         self.assertEqual(set(empty["integrations"]), set(setup.INTEGRATIONS))
         self.assertEqual(set(empty["toolchains"]), set(setup.build_toolchains().TOOLS))
+        checks = {k: v["resource_check"] for k, v in empty["integrations"].items() if "resource_check" in v}
+        self.assertEqual(set(checks), set(setup.INTEGRATIONS) - {"Local Bridge", "Codex", *setup.TERMINAL_AGENTS})
+        self.assertEqual(len(checks), 15)
+        for check in checks.values():
+            self.assertEqual(check["state"], "not_assessed")
+            self.assertTrue(check["command"].startswith("luchtar "))
+            self.assertRegex(check["command"], r"verify|--adb")
+            self.assertNotRegex(check["command"], r"publish|deliver| send |deploy")
+        for agent in ("Codex", *setup.TERMINAL_AGENTS):
+            row = empty["integrations"][agent]["agent"]
+            self.assertFalse(row["installed"])
+            self.assertFalse(row["interactive_job"])
+            self.assertIsNone(row["account_identity"])
+            self.assertEqual(row["session"], row["quota"])
+            self.assertEqual(row["authorization"], "requires_project_check")
         self.assertEqual(empty["integrations"]["Git y GitHub"]["tools"], {"git": True, "gh": False})
         self.assertFalse(empty["integrations"]["ADB"]["tools"]["adb"])
         for name, command in (("Google Drive", "drive"), ("Resend", "resend")):

@@ -142,6 +142,8 @@ Usa cuentas dedicadas y los campos ocultos de cada proveedor. En **Git y GitHub*
 
 Si se necesitan paquetes de Ubuntu, revisa el plan y confirma en Windows. Vuelve a **Configurar** en la TUI. Nunca introduzcas allí una contraseña administrativa.
 
+Ejecuta `luchtar integrations` para consultar las herramientas, los SDK y las comprobaciones de cada proveedor. En `resource_check.command` reemplaza los marcadores por el destino autorizado. Una sesión puede estar activa y carecer de acceso al proyecto. En las CLI comprueba por separado sesión, permiso de delegación y cuota. Cuando un dato no se puede verificar, queda sin confirmar.
+
 ### Guías oficiales
 
 Las **skills** son guías que publican los proveedores. Tú eliges cuáles instalar. ChatGPT y los agentes de terminal eligen la guía principal según la tarea. Pueden reutilizar lo leído o prescindir de guías, por ejemplo para resumir un texto.
@@ -154,7 +156,7 @@ Las **skills** son guías que publican los proveedores. Tú eliges cuáles insta
 
 > Aplica PROJECT_OS.md. ¿Cómo comparto un archivo de Drive con permiso de lectura y envío el enlace por Gmail? Dame dos pasos e indica qué guías usaste. No consultes cuentas ni envíes nada.
 
-Puedes comprobarlo en la actividad de ChatGPT (`skill_context`) o de Codex (`luchtar skills recipe-email-drive-link`). Ambos reciben `gws-shared` una sola vez, seguida de `gws-drive`, `gws-gmail` y la receta. Instalar guías no conecta cuentas, no concede permisos ni instala herramientas como `gws`.
+Puedes comprobarlo en la actividad de ChatGPT (`skill_context`) o de las tres CLI (`luchtar skills --automatic recipe-email-drive-link`). Los cuatro agentes reciben `gws-shared` una sola vez, seguida de `gws-drive`, `gws-gmail` y la receta. Instalar guías no conecta cuentas, no concede permisos ni instala herramientas como `gws`.
 
 <details>
 <summary>Consultar el catálogo de 306 guías por integración</summary>
@@ -202,6 +204,8 @@ También puedes usar Unity con Unity CLI, el editor, la licencia y los módulos 
 
 ## Job Monitor
 
+**Job Monitor** funciona también sin Bridge. Muestra la cola de esta instalación. Filtra por proyecto, estado, agente y origen. Abrir una sesión interactiva no crea un Job. Para conservar evidencia inicia el trabajo con `luchtar jobs submit`.
+
 ### Usar Jobs desde la terminal
 
 Desde cualquiera de las tres CLI, puedes guardar un encargo en la cola sin abrir ChatGPT. En una instalación sin Bridge, ejecuta estos dos comandos desde una carpeta de prueba. El segundo procesa la cola local en primer plano.
@@ -215,11 +219,16 @@ Si ya tienes el Bridge configurado, omite `run`. El servicio procesa la cola com
 
 ```sh
 luchtar jobs list --limit 10
+luchtar jobs list --agent agy --origin chatgpt
 luchtar jobs status ID --wait 10
 luchtar jobs evidence ID --stream stdout
 ```
 
 Para detener un encargo usa `luchtar jobs cancel ID`. Si quedó interrumpido usa `luchtar jobs reconcile ID`. Verifica la limpieza y los cambios antes de repetir. Cada encargo nuevo requiere una clave distinta.
+
+En **Resultado y eventos** compara el modelo y el esfuerzo pedidos con los que la CLI confirmó. El esfuerzo previo de Antigravity corresponde a una consulta anterior al turno. Un agente declarado al enviar un Job local identifica la sesión que lo pidió. Los campos vacíos indican que no hay evidencia.
+
+Para conservar un archivo de un Job usa `luchtar jobs register-artifact ID RUTA`. Revisa su tamaño y SHA-256 en `luchtar jobs evidence ID`. Recupera la copia privada con `luchtar jobs get-artifact ID_ARTEFACTO` y comprueba `verified`.
 
 ### Seguir los Jobs del Bridge
 

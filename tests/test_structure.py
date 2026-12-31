@@ -79,7 +79,7 @@ class Structure(unittest.TestCase):
             from project_os_bridge import job_cli
             parser = argparse.ArgumentParser()
             actions = job_cli.add_commands(parser.add_subparsers()).choices
-        names = re.findall(r"^\| `([a-z]+)` \|", jobs.split("\n### ", 1)[0], re.M)
+        names = re.findall(r"^\| `([a-z]+(?:-[a-z]+)*)` \|", jobs.split("\n### ", 1)[0], re.M)
         self.assertEqual(set(names), set(actions))
 
     def test_methodology_is_self_contained(self):

@@ -51,7 +51,7 @@ def terminal_environment():
     # Keep session locations and the Job binding without forwarding ambient service tokens.
     allowed = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "TZ",
                "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-               "GH_CONFIG_DIR", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME",
+               "GH_CONFIG_DIR", "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME",
                "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING"}
     return {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LC_")}
 
@@ -116,7 +116,9 @@ def native_environment(args):
     }
     if tool in credential_overrides:
         # Administrative session actions must not silently select an ambient token or destination.
-        env = {key: value for key, value in os.environ.items() if key not in credential_overrides[tool]}
+        # Keep the explicit key exclusions as a second guard on the minimal Codex environment.
+        source = terminal_environment() if tool == "codex" else os.environ
+        env = {key: value for key, value in source.items() if key not in credential_overrides[tool]}
         if tool == "netlify":
             env["NETLIFY_USE_LEGACY_AUTH_STORAGE"] = "1"
         elif tool == "firebase":
@@ -3323,6 +3325,27 @@ def agent_session(provider, run):
         return False
 
 
+def agent_quota(tool, run):
+    """An explicit check only. A group observation is neither a reservation nor a model guarantee."""
+    if tool != "agy":
+        return "unknown"
+    try:
+        code, raw = run(["agy", "--no-server", "usage", "--json"])
+        if not code:
+            groups = json.loads(raw)["command"]["data"]["groups"]
+            fractions = [b["remaining_fraction"] for g in groups if g["name"] == "Gemini Models"
+                         for b in g["buckets"]]
+            if fractions and all(type(f) in (int, float) and 0 <= f <= 1 for f in fractions):
+                if all(f > 0 for f in fractions):
+                    return "gemini_available"
+                if not any(fractions):
+                    return "gemini_exhausted"
+                return "gemini_partial"
+    except (KeyError, OSError, TypeError, ValueError, RecursionError):
+        pass
+    return "unknown"
+
+
 def native_session_state(name, provider):
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify", "Cloudflare"}:
         return "Consulta el acceso nativo con Verificar."
@@ -3592,6 +3615,27 @@ def skill_catalog():
         return {"status": "unavailable", "names": []}
 
 
+def resource_check(name, methods):
+    """Publish read checks only, separately from session checks and mutating operations."""
+    launcher = LAUNCHER_NAME
+    special = {
+        "Git y GitHub": ("repository", "github --account LOGIN --repo OWNER/REPO --verify"),
+        "Cloudflare": ("worker", "cloudflare --account ID --worker NOMBRE --verify"),
+        "Netlify": ("site", NETLIFY_VERIFY),
+        "Google Drive": ("folder_capability", "drive verify --owner PERMISSION_ID --folder ID"),
+        "Resend": ("sender_domain", "resend verify --domain-id ID"),
+        "OCI CLI": ("compartment", "oci --profile NOMBRE --verify --compartment-id OCID"),
+        "ADB": ("transport", "integrations --adb SERIAL TRANSPORT_ID"),
+    }
+    if name in special:
+        scope, command = special[name]
+        return {"scope": scope, "command": f"{launcher} {command}"}
+    for field, scope in (("verify_project", "project"), ("verify_target", "environment_path"),
+                         ("verify_track", "track"), ("verify_profile", "profile_identity")):
+        if field in methods[0]:
+            return {"scope": scope, "command": methods[0][field]}
+
+
 def integration_inventory(root, *, which=shutil.which, toolchains=None):
     """Metadata-only observation shared by the TUI, installed launcher and MCP."""
     launcher = LAUNCHER_NAME
@@ -3710,6 +3754,16 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
         else:
             methods = [native_method("native_session", name, provider["tool"])]
         rows[name] = {"tools": available(tools), "authentication": methods}
+        if target := resource_check(name, methods):
+            rows[name]["resource_check"] = {**target, "state": "not_assessed"}
+        if name in ("Codex", *TERMINAL_AGENTS):
+            tool = provider["tool"]
+            rows[name]["agent"] = {
+                "installed": rows[name]["tools"][tool], "session": "not_assessed",
+                "permission_file": configured(config / "delegations" / tool),
+                "authorization": "requires_project_check", "account_identity": None,
+                "quota": "not_assessed", "interactive_job": False,
+            }
     rows["Local Bridge"]["installed_runtime"] = bridge_observer(root) is not None
     rows["Local Bridge"]["local_status"] = local_status
     toolchains = build_toolchains() if toolchains is None else toolchains
@@ -3744,10 +3798,12 @@ def integration_verify(root, name):
     scope = "authentication_or_native_access"
     details = {}
     try:
-        if name in TERMINAL_AGENTS:
+        if name in ("Codex", *TERMINAL_AGENTS):
             scope = "native_session_only"
+            details.update(quota="unknown", account_identity=None, authorization="requires_project_check")
             if agent_session(NATIVE[name], lambda args: probe(args, cwd="/")):
                 state = "verified"
+                details["quota"] = agent_quota(NATIVE[name]["tool"], lambda args: probe(args, cwd="/"))
         elif name == "Sentry":
             scope = "local_sessions_only"
             accounts = sentry_accounts()
@@ -5325,6 +5381,19 @@ def adb_inventory(run):
     return devices
 
 
+def adb_check(serial, transport, *, run=probe):
+    """Check only the selected transport, never reconnect or fall back to a different device."""
+    if not serial or not re.fullmatch("[0-9]{1,20}", transport):
+        return 2
+    device = (adb_inventory(run) or {}).get(serial)
+    matched = bool(device and device.state == "device" and device.transport_id == transport)
+    if matched:
+        code, state = run(["adb", "-t", transport, "get-state"])
+        matched = not code and state.strip() == "device" and (adb_inventory(run) or {}).get(serial) == device
+    print(json.dumps({"scope": "transport", "state": "verified" if matched else "unconfirmed"}))
+    return 0 if matched else 1
+
+
 def select_adb_transport(ui, run, *, endpoint=None, tcp_only=False):
     devices = adb_inventory(run)
     if devices is None:
@@ -5463,10 +5532,15 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
                         "not_authenticated": "No hay sesión de usuario vigente.",
                         "unconfirmed": "Autenticación sin confirmar para el método seleccionado."}[state]])
         return state == "verified"
-    if name in TERMINAL_AGENTS:
+    if name in ("Codex", *TERMINAL_AGENTS):
         ok = agent_session(provider, run)
-        ui.show(name, ["Sesión nativa verificada. Comprueba cuota y permisos antes de delegar." if ok else
-                       "Sesión sin confirmar. Inicia sesión y verifica el acceso en Ubuntu."])
+        quota = agent_quota(provider["tool"], run) if ok else "unknown"
+        ui.show(name, ["Sesión nativa verificada." if ok else "Sesión sin confirmar. Revisa el acceso en Ubuntu.",
+                       {"gemini_available": "Gemini con cuota disponible en la consulta.",
+                        "gemini_exhausted": "Cuota de Gemini agotada.",
+                        "gemini_partial": "Cuota de Gemini disponible en parte del grupo.",
+                        "unknown": "Cuota sin confirmar."}[quota],
+                       "Comprueba el modelo y la autorización de este proyecto antes de delegar."])
         return ok
     ok = run(list(provider["verify"]))[0] == 0
     ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else

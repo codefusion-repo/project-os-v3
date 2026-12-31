@@ -960,11 +960,14 @@ def admin_command(action, *args, expected_local=None):
 
 
 def show_skills(provider, args):
-    if len(args) > 1:
-        print("Uso: luchtar skills [NOMBRE]", file=sys.stderr)
+    automatic = args[:1] == ["--automatic"]
+    if automatic:
+        args = args[1:]
+    if len(args) > 1 or automatic and not args:
+        print("Uso: luchtar skills [[--automatic] NOMBRE]", file=sys.stderr)
         return 2
     try:
-        result = provider.skill_context(args[0]) if args else provider.skill_catalog()
+        result = provider.skill_context(args[0], automatic=automatic) if args else provider.skill_catalog()
     except (OSError, ValueError, RecursionError) as exc:
         errors = {
             "SKILL_DEPENDENCY_UNAVAILABLE": "Falta una guía obligatoria o está desactivada. Revisa Guías oficiales.",
@@ -995,7 +998,11 @@ def main(argv=None):
             command = admin_command("terminal-jobs", *argv[1:])
             provider = load_tool("provider_setup")
             provider.activate_native_paths(ROOT)
-            return subprocess.call(command, env=provider.terminal_environment())
+            env = provider.terminal_environment()
+            initiator = os.environ.get("LUCHTAR_TERMINAL_AGENT")
+            if initiator in ("codex", "claude", "agy"):
+                env["LUCHTAR_TERMINAL_AGENT"] = initiator
+            return subprocess.call(command, env=env)
         except (OSError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -1037,10 +1044,12 @@ def main(argv=None):
                 return load_tool("play_publish").command(argv[1:], provider, verifier)
             return provider.play_command(argv[1:])
         if argv[0] == "integrations":
+            if len(argv) == 4 and argv[1] == "--adb":
+                return provider.adb_check(argv[2], argv[3])
             if len(argv) == 3 and argv[1] == "--verify":
                 return provider.integration_verify(ROOT, argv[2])
             if argv[1:]:
-                print(f"Uso: {provider.LAUNCHER_NAME} integrations [--verify PROVEEDOR]", file=sys.stderr)
+                print(f"Uso: {provider.LAUNCHER_NAME} integrations [--verify PROVEEDOR | --adb SERIAL TRANSPORT_ID]", file=sys.stderr)
                 return 2
             print(json.dumps(provider.integration_inventory(ROOT), ensure_ascii=False))
             return 0
@@ -1078,7 +1087,8 @@ def main(argv=None):
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='preparar un prototipo con implement')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
-    parser.epilog = (f'Inventario: {prog} integrations. Guías: {prog} skills [NOMBRE]. '
+    parser.epilog = (f'Inventario: {prog} integrations. Guías: {prog} skills [[--automatic] NOMBRE]. '
+                     f'Agentes: Codex, Claude Code y Antigravity CLI. {prog} delegate {{codex,claude,agy}} --help. '
                      f'AWS: {prog} aws --profile NOMBRE --verify. '
                      f'OCI: {prog} oci --profile NOMBRE --verify [--compartment-id OCID]. '
                      f'Infisical: {prog} infisical --accounts | --verify user | [--account NOMBRE] --verify machine '

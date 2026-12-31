@@ -96,6 +96,23 @@ class DriveDeliveryTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_destination_requires_owner_folder_and_capability_without_mutating(self):
+        good = dict(id="folder", mimeType=FOLDER_MIME, trashed=False, capabilities={"canAddChildren": True})
+        for owner, delta in (("other", {}), ("me", {"id": "other"}), ("me", {"trashed": True}),
+                             ("me", {"capabilities": {}}), ("me", {"capabilities": "invalid"}),
+                             ("me", {"capabilities": {"canAddChildren": False}}),
+                             ("me", {})):
+            client = DrivePublisher(self.credential, transport=httpx.MockTransport(self.handle))
+            self.addCleanup(client.close)
+            with patch.object(client, "_json", side_effect=[{"user": {"permissionId": owner}}, {**good, **delta}]) as get:
+                if owner == "me" and not delta:
+                    self.assertFalse(client.check_destination("me", "folder")["uploaded"])
+                else:
+                    with self.assertRaises(DriveDeliveryError):
+                        client.check_destination("me", "folder")
+                self.assertEqual(get.call_count, 2 if owner == "me" else 1)
+                self.assertTrue(all(call.args[0] == "GET" for call in get.call_args_list))
+
     def test_private_exact_bytes_and_same_id_reconciliation(self):
         sent = self.deliver()
         self.assertEqual(sent, {"file_id": "file", "sha256": SHA, "size": len(BODY),

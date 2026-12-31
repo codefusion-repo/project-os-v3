@@ -376,6 +376,24 @@ class ProviderSkills(unittest.TestCase):
             tools.skill_context("aws-deployment", automatic=True)
         self.assertIn("Private body", tools.skill_context("aws-deployment")["content"])
 
+    def test_explicit_invocation_and_custom_exclusions_in_all_terminal_environments(self):
+        folder = self.guide.target.parent / "named"
+        (folder / "agents").mkdir(parents=True)
+        (folder / "SKILL.md").write_bytes(document("named", "fixture"))
+        (folder / "agents/openai.yaml").write_text("policy:\n  allow_implicit_invocation: false\n")
+        custom = Path.home() / "custom"
+        custom.mkdir(mode=0o700)
+        os.environ["CODEX_HOME"] = str(custom)
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            self.assertEqual(selector.show_skills(tools, ["--automatic", "named"]), 2)
+            self.assertEqual(selector.show_skills(tools, ["named"]), 0)
+            config = custom / "config.toml"
+            config.touch(mode=0o600)
+            config.write_text('[[skills.config]]\nname="named"\nenabled=false\n')
+            with patch.dict(os.environ, tools.terminal_environment(), clear=True):
+                self.assertEqual(selector.show_skills(tools, ["named"]), 2)
+                self.assertNotIn("named", tools.skill_catalog()["names"])
+
     def test_large_catalog_and_visible_overflow_do_not_block_exact_reads(self):
         for idx in range(150):
             folder = self.guide.target.parent / f"sample-{idx}"

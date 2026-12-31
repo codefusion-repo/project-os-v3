@@ -487,6 +487,7 @@ class Administration:
         self.load_tool = selector.load_tool
         self.local = selector.project_local
         self.memory_command = selector.memory_command
+        self.admin_command = getattr(selector, "admin_command", None)
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
         self.installation_pending = selector.load_tool(
@@ -672,7 +673,8 @@ class Administration:
             self.ui.show(name, [f"Sesión sin confirmar. Ve a Integraciones → {name} → Iniciar sesión."])
             return
         self.ui.clear()
-        env = tools.native_environment(command)
+        env = tools.terminal_environment()
+        env["LUCHTAR_TERMINAL_AGENT"] = provider["tool"]
         for key in ("LUCHTAR_CONSOLE", "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING"):
             env.pop(key, None)
         try:
@@ -697,6 +699,7 @@ class Administration:
                 return
             info = [state_row("Versión", version or "Sin confirmar"),
                     state_row("Delegaciones de ChatGPT", str(len(permissions)) + " permisos por proyecto"),
+                    "Verifica la sesión y consulta la cuota. La apertura interactiva no crea un Job.",
                     *tools.PROVIDER_GUIDANCE[name]]
             options = [("install", "Instalar — Usar el instalador oficial")]
             if version:
@@ -1513,6 +1516,7 @@ class Administration:
                 options.insert(-1, ("pat", "Servicio · PAT en Infisical"))
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
             if name == "Codex":
+                info.append("Sesión y permiso por proyecto independientes. Cuota sin confirmar. Abrir no crea un Job.")
                 options.append(("delegate", "Delegaciones de ChatGPT — Autorizar o retirar por proyecto"))
             if github:
                 options.append(("git-versions", "Consultar versiones — git · Instalar o actualizar"))
@@ -2198,13 +2202,27 @@ class Administration:
     def evidence(result):
         return json.dumps(result, indent=2, ensure_ascii=True).splitlines() if result else ["Evidencia no disponible."]
 
+    @staticmethod
+    def job_context(job):
+        origin = {"chatgpt": "ChatGPT", "local": "Local"}.get(job.get("origin"))
+        if not job.get("agent"):
+            return origin or ""
+        if job.get("agent_source") == "declared":
+            return f'{origin} · {job["agent"]} (declarado)'
+        requested = " / ".join(job.get("requested_" + k) or "?" for k in ("model", "effort"))
+        observed = " / ".join(job.get("observed_" + k) or "sin confirmar" for k in ("model", "effort"))
+        prior = job.get("preflight_effort")
+        return (f'{origin or "Origen sin confirmar"} · {job["agent"]} · Pedido {requested} · Observado {observed}'
+                + (f" · Esfuerzo previo {prior}" if prior else ""))
+
     def monitor(self):
-        python = self.python()
-        if not python or not os.path.lexists(self.instance):
+        local = not os.path.lexists(self.instance)
+        python = None if local else self.python()
+        if not (self.admin_command if local else python):
             self.ui.show("Job Monitor", ["× Bridge no disponible. Verifica la instalación y su receipt."])
             return
 
-        filters = dict(state=None, type=None, project=None)
+        filters = dict(state=None, type=None, project=None, agent=None, origin=None)
         activity = False
         page_index = 0
         focus = None
@@ -2212,13 +2230,23 @@ class Administration:
         projects = {}
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
 
-        def query(*args):
-            return self.providers.bridge_query(python, self.instance, *args)
+        def query(*args, page=None):
+            if not local:
+                return self.providers.bridge_query(python, self.instance, *args)
+            try:
+                command = self.admin_command(*args, expected_local=True)
+                code, data = self.providers.probe(command, input_text=json.dumps(page) if page else None)
+                return None if code else json.loads(data)
+            except (OSError, ValueError):
+                return None
 
         def refresh(focused):
             request = dict(page=page_index, focus=focused[1] if isinstance(focused, tuple) else None,
                            activity=activity, kind=filters["type"], status=filters["state"],
                            project=filters["project"])
+            request.update({k: filters[k] for k in ("agent", "origin") if filters[k]})
+            if local:
+                return query("jobs", "--snapshot", "--page", page=request)
             # As for maintenance, use the installed admin code even after a wheel rollback.
             rc, result = self.providers.bridge_local(self.root, self.instance, "jobs", "--snapshot", "--page",
                                                       python=python, page=request)
@@ -2229,6 +2257,7 @@ class Administration:
         def render():
             nav = [("refresh", "Actualizar"), ("state", "Filtrar por estado"),
                    ("type", "Filtrar por tipo"), ("project", "Filtrar por proyecto"),
+                   ("agent", "Filtrar por agente"), ("origin", "Filtrar por origen"),
                    ("activity", "Ver historial" if activity else "Ver actividad"),
                    ("back", "Volver")]
             if snapshot is None:
@@ -2253,6 +2282,10 @@ class Administration:
                 totals("maintenance", "Mantenimiento global", maintenance_counts),
                 f'{filters["state"] or "Todos"} · {types.get(filters["type"], "Todos")} · {project_name}',
             ]
+            if filters["agent"] or filters["origin"]:
+                summary.append(f'Agente {filters["agent"] or "Todos"} · Origen {filters["origin"] or "Todos"}')
+            if local:
+                summary.append("Historial local · Las sesiones interactivas no crean Jobs.")
             visible = snapshot["jobs"]
             summary.insert(1, f'{"Actividad" if activity else "Historial"} · {snapshot["total"]} resultados filtrados'
                            f' · Página {page_index + 1} · {len(visible)} visibles')
@@ -2265,6 +2298,8 @@ class Administration:
             rows = []
             for job in visible:
                 label = job["label"] or "Ejecución"
+                if details := self.job_context(job):
+                    label = details + " · " + label
                 context = job["cwd"] or "Global"
                 if job.get("project"):
                     context = f'{job["project"]} · {context}'
@@ -2319,10 +2354,15 @@ class Administration:
                     options = [(value, value) for value in choices]
                 elif choice == "type":
                     options = list(types.items())
+                elif choice == "agent":
+                    options = [("codex", "Codex"), ("claude", "Claude Code"), ("agy", "Antigravity CLI")]
+                elif choice == "origin":
+                    options = [("local", "Local"), ("chatgpt", "ChatGPT")]
                 else:
                     options = [("", "Sin proyecto")]
                     options += [(name, self.project_label(name, count)) for name, count in projects.items()]
-                selected = self.ui.menu("Filtrar por " + {"state": "estado", "type": "tipo", "project": "proyecto"}[choice],
+                selected = self.ui.menu("Filtrar por " + {"state": "estado", "type": "tipo", "project": "proyecto",
+                                                            "agent": "agente", "origin": "origen"}[choice],
                                         [((), "Todos"), *options], focus=filters[choice] if filters[choice] is not None else ())
                 if selected is not None:
                     snapshot = None
@@ -2517,6 +2557,8 @@ class Administration:
             if choice == "details":
                 result = query("jobs", "--job", ident)
                 summary = self.qa_lines(result) if result and result.get("recording") else []
+                if result and (details := self.job_context(result)):
+                    summary.insert(0, details)
                 self.ui.show("Resultado", summary + self.evidence(result))
                 continue
             offset = 0
@@ -2770,7 +2812,7 @@ class Administration:
             rc = self.providers.execute(command)
             message = "Proyecto desactivado. Se conserva el historial."
             if verb == "bind":
-                message = ("Memoria activa. Abre Codex en uno de los repositorios seleccionados." if local else
+                message = ("Memoria activa. Abre Codex, Claude Code o Antigravity en un repositorio seleccionado." if local else
                            "Para usar ChatGPT, copia el JSON en las instrucciones privadas del proyecto.")
             self.ui.command_result(title, [message if not rc else "Cambio sin confirmar. Revisa el mensaje anterior."])
 

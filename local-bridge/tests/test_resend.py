@@ -26,6 +26,24 @@ class ResendVerificationTests(unittest.TestCase):
                 self.assertFalse(actual["send_verified"])
                 request.assert_called_once_with("re_fixture_only", "GET", "/domains")
 
+    def test_sender_domain_is_bound_to_id_and_session_and_never_sends(self):
+        ident = "01234567-aaaa-bbbb-cccc-0123456789ab"
+        session = {"sender": "team@example.invalid", "api_key": "fixture"}
+        domain = dict(id=ident, name="example.invalid", status="verified")
+        for delta in ({"id": "other"}, {"name": "other.invalid"}, {"status": "pending"}, {}):
+            connection = Mock()
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({**domain, **delta}).encode()
+            with patch.object(resend.http.client, "HTTPSConnection", return_value=connection):
+                result = resend.verify_domain(session, ident)
+            self.assertEqual(result["accepted"], not delta)
+            self.assertFalse(result["send_verified"])
+            self.assertNotIn("invalid", json.dumps(result))
+            self.assertEqual(connection.request.call_args.args[:2], ("GET", "/domains/" + ident))
+        with self.assertRaises(ValueError):
+            resend.verify_domain(session, "../untrusted")
+
     def test_provider_error_category_only(self):
         connection = Mock()
         response = connection.getresponse.return_value

@@ -37,6 +37,55 @@ class Agents(unittest.TestCase):
     def grant(self, tool="claude"):
         self.agents.save_grants(setup, tool, {}, {"Demo": self.agents.project_scope(PROJECT)})
 
+    def test_three_interactive_and_delegated_environments_share_sdk_and_preference_paths(self):
+        root = setup.provider_directory()
+        root.mkdir(mode=0o700, parents=True)
+        for directory in setup.MANAGED_TOOL_PATHS:
+            (root / directory).mkdir(mode=0o700, parents=True, exist_ok=True)
+        for key, directory, executable in setup.TOOLCHAIN_ENV:
+            (root / directory / executable).touch()
+        os.environ.update(CODEX_HOME=str(self.home / "custom"), GH_CONFIG_DIR=str(self.home / "github"),
+                          XDG_CONFIG_HOME=str(self.home / "settings"), GH_TOKEN="fixture", AWS_SECRET_ACCESS_KEY="dummy")
+        setup.activate_native_paths()
+        env = setup.terminal_environment()
+        for directory in setup.MANAGED_TOOL_PATHS:
+            self.assertIn(str(root / directory), env["PATH"].split(os.pathsep))
+        for key, directory, _ in setup.TOOLCHAIN_ENV:
+            self.assertEqual(env[key], str(root / directory))
+        for key in ("CODEX_HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+            self.assertEqual(env[key], os.environ[key])
+        for key in ("GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"):
+            self.assertNotIn(key, env)
+        with patch.dict(os.environ, CODEX_API_KEY="fixture"):
+            native = setup.native_environment(["codex", "login", "status"])
+            for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY"):
+                self.assertNotIn(key, native)
+        self.admin.agent_folder = Mock(return_value=self.home)
+        for name in ("Codex", *setup.TERMINAL_AGENTS):
+            self.launch.reset_mock()
+            self.admin.open_agent(name)
+            launched = self.launch.call_args.kwargs["env"].copy()
+            self.assertEqual(launched.pop("LUCHTAR_TERMINAL_AGENT"), setup.NATIVE[name]["tool"])
+            self.assertEqual(launched, {k: v for k, v in env.items()
+                                        if k not in {"LUCHTAR_MEMORY_BINDING", "PROJECT_OS_JOB_EVIDENCE"}})
+
+    def test_quota_and_adb_require_distinct_evidence(self):
+        for values, expected in (([0, 0], "gemini_exhausted"), ([0, 1], "gemini_partial"),
+                                 ([0.1], "gemini_available"), ([True], "unknown"), ([], "unknown")):
+            group = {"name": "Gemini Models", "buckets": [{"remaining_fraction": f} for f in values]}
+            run = Mock(return_value=(0, json.dumps({"command": {"data": {"groups": [group]}}})))
+            self.assertEqual(setup.agent_quota("agy", run), expected)
+            for tool in ("codex", "claude"):
+                self.assertEqual(setup.agent_quota(tool, run), "unknown")
+            run.assert_called_once()
+        listing = "List of devices attached\nS device transport_id:7\n"
+        for state, end, code in (("device", listing, 0), ("offline", listing, 1),
+                                 ("device", listing.replace(":7", ":8"), 1)):
+            run = Mock(side_effect=[(0, listing), (0, state), (0, end)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(setup.adb_check("S", "7", run=run), code)
+            self.assertEqual(run.call_args_list[1].args[0], ["adb", "-t", "7", "get-state"])
+
     def test_registered_checkout_and_native_approvals(self):
         folder = self.home / "project with spaces"
         folder.mkdir()
@@ -52,7 +101,8 @@ class Agents(unittest.TestCase):
                 self.assertIn("Adapter", command[-1])
                 self.assertIn("luchtar --methodology", command[-1])
                 self.assertEqual(kwargs["cwd"], folder)
-                self.assertEqual(kwargs["env"], {"HOME": str(self.home), "PATH": "/bin"})
+                self.assertEqual(kwargs["env"], {"HOME": str(self.home), "PATH": "/bin",
+                                                 "LUCHTAR_TERMINAL_AGENT": command[0]})
                 if name == "Claude Code":
                     self.assertIn("default", command)
                     self.assertIn("--append-system-prompt", command)
@@ -271,6 +321,10 @@ class Agents(unittest.TestCase):
         self.assertEqual(self.invoke(), 0, self.err.getvalue())
         command = popen.call_args.args[0]
         self.assertEqual(command[0], "claude")
+        self.assertIn("Bash(luchtar skills *)", command)
+        self.assertIn("Bash(luchtar memory read *)", command)
+        self.assertNotIn("Bash(luchtar memory *)", command)
+        self.assertNotIn("Bash(luchtar integrations *)", command)
         self.assertNotIn(TASK["objective"], str(command))
         self.assertNotIn("OPENAI_API_KEY", popen.call_args.kwargs["env"])
         message = json.loads(process.stdin.getvalue())["message"]["content"]

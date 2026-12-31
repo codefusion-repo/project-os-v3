@@ -5,8 +5,10 @@ from pathlib import Path
 import sys
 import time
 
+from .artifacts import Artifacts
 from .core import Jobs, STATES
 from .lifecycle import exclusive_lifecycle, prepared_unit, snapshot
+from .job_tracking import AGENTS, ORIGINS
 from .maintenance import TERMINAL
 from .memory_local import LOCAL, first_registration, local_state
 from .worker import reconcile, run_pending
@@ -18,6 +20,7 @@ def add_commands(commands):
     submit = actions.add_parser("submit", allow_abbrev=False)
     submit.add_argument("--key", required=True)
     submit.add_argument("--label")
+    submit.add_argument("--agent", choices=AGENTS, help="Declared local submitting agent, never a permission")
     submit.add_argument("--cwd", default=os.getcwd())
     submit.add_argument("--create-cwd", action="store_true", help="Create the final directory at dispatch")
     submit.add_argument("--stdin", action="store_true", help="Read up to 16 KiB of UTF-8 input")
@@ -26,6 +29,8 @@ def add_commands(commands):
     listing = actions.add_parser("list")
     listing.add_argument("--state", choices=STATES)
     listing.add_argument("--label")
+    listing.add_argument("--agent", choices=AGENTS)
+    listing.add_argument("--origin", choices=ORIGINS)
     listing.add_argument("--cursor", type=int)
     listing.add_argument("--limit", type=int, default=20)
     for name in ("status", "evidence", "cancel", "reconcile"):
@@ -37,12 +42,21 @@ def add_commands(commands):
             action.add_argument("--stream", choices=("stdout", "stderr"))
             action.add_argument("--cursor", type=int, default=0)
             action.add_argument("--limit", type=int, default=8192)
+    register = actions.add_parser("register-artifact", help="Keep a private copy for an existing Job")
+    register.add_argument("job_id")
+    register.add_argument("path")
+    register.add_argument("--label")
+    get = actions.add_parser("get-artifact", help="Verify the stored copy or read one base64 page")
+    get.add_argument("artifact_id")
+    get.add_argument("--cursor", type=int)
+    get.add_argument("--limit", type=int, default=16384)
     return actions
 
 
 def operate(args, queue, actor):
     if args.operation == "list":
-        return queue.list(actor, {"state": args.state, "label": args.label}, args.cursor, args.limit)
+        filters = {key: getattr(args, key) for key in ("state", "label", "origin", "agent")}
+        return queue.list(actor, filters, args.cursor, args.limit)
     if args.operation == "status":
         deadline = time.monotonic() + args.wait
         while True:
@@ -62,10 +76,18 @@ def operate(args, queue, actor):
 
 def submit(args, queue, actor, payload):
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    return queue.submit(actor, command, args.cwd, args.key, payload, args.label, create_cwd=args.create_cwd)
+    return queue.submit(actor, command, args.cwd, args.key, payload, args.label, create_cwd=args.create_cwd,
+                        origin="local", initiator=args.agent or os.environ.get("LUCHTAR_TERMINAL_AGENT"))
 
 
-def execute(args, root, maintenance, owner):
+def artifact(args, queue, actor):
+    store = Artifacts(queue)
+    if args.operation == "register-artifact":
+        return store.register(actor, args.job_id, args.path, args.label)
+    return store.get(actor, args.artifact_id, cursor=args.cursor, limit=args.limit)
+
+
+def execute(args, root, maintenance, owner, *, enrich=lambda result, queue, actor: result):
     if "PROJECT_OS_JOB_EVIDENCE" in os.environ:
         raise ValueError("NESTED_JOB_CLI")
     if root != Path.home() / ".project-os-bridge":
@@ -76,7 +98,8 @@ def execute(args, root, maintenance, owner):
         if len(data) > 16384:
             raise ValueError("STDIN_LIMIT")
         payload = data.decode("utf-8")
-    read = args.operation in ("list", "status", "evidence")
+    read = args.operation in ("list", "status", "evidence", "get-artifact")
+    transfer = args.operation in ("register-artifact", "get-artifact")
     if args.local_only:
         # Serialize admission with first registration and adoption. A partial
         # instance must never route the operator to another database.
@@ -94,24 +117,28 @@ def execute(args, root, maintenance, owner):
 
                 return first_registration(state, args, initial_submit)
             queue = Jobs(state, read_only=read, create=False)
+            if transfer:
+                return artifact(args, queue, LOCAL)
             if args.operation == "submit":
                 return submit(args, queue, LOCAL, payload)
         if args.operation == "run":
             run_pending(queue, enabled=lambda: not os.path.lexists(root))
             return {"pending": bool(queue.list(LOCAL, {"state": "QUEUED"}, None, 1)["jobs"])}
-        return operate(args, queue, LOCAL)
+        return enrich(operate(args, queue, LOCAL), queue, LOCAL)
 
     if args.operation == "run":
         raise ValueError("INSTANCE_OWNS_WORKER")
     verifier = owner(root)
     queue = Jobs(verifier.state_dir, read_only=read, create=False)
-    if args.operation != "submit":
-        return operate(args, queue, verifier.subject)
+    if not transfer and args.operation != "submit":
+        return enrich(operate(args, queue, verifier.subject), queue, verifier.subject)
     # A local request must not restart a stopped service or reopen browser access.
     with maintenance.locked():
         record = maintenance.current()
         if record and record["state"] not in TERMINAL:
             raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
+        if transfer:
+            return artifact(args, queue, verifier.subject)
         service = snapshot(prepared_unit(root))
         if service["active"] != "active" or service["pending_job"] or not verifier.enabled():
             raise ValueError("WORKER_UNAVAILABLE")

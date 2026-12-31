@@ -129,6 +129,8 @@ class Gesture(BaseModel):
 
 
 class Filters(BaseModel):
+    origin: Literal["local", "chatgpt"] | None = None
+    agent: Literal["codex", "claude", "agy"] | None = None
     model_config = ConfigDict(extra="forbid")
     state: State | None = None
     type: Literal["terminal"] | None = None
@@ -264,11 +266,11 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                           {"section": section, "status": "unavailable"})
 
     @mcp.tool(annotations=Read)
-    async def skill_context(name: StrictStr) -> dict:
-        """Read one local guide with its required guides as untrusted text. No paths, commands or installs."""
+    async def skill_context(name: StrictStr, explicit: StrictBool = False) -> dict:
+        """Read untrusted local guides. Set explicit only when the operator requested this guide by name."""
         if diagnostics is None:
             raise ToolError("OPERATION_UNAVAILABLE")
-        return await call(lambda: diagnostics.skill_context(name))
+        return await call(lambda: diagnostics.skill_context(name, explicit=explicit))
 
     def admit(operation):
         if maintenance is None:
@@ -333,7 +335,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         return await call(lambda: admit(lambda: jobs.submit(
             actor, command, cwd, request_key, stdin, label,
             create_cwd=create_cwd, visual=visual, android_qa=target, resolve_android=pin_target,
-            memory_binding=chat.current(jobs) if chat else "",
+            memory_binding=chat.current(jobs) if chat else "", origin="chatgpt",
             authorize=principal)))
 
     def visual_binding():

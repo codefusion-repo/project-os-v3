@@ -993,7 +993,7 @@ class AuthTests(unittest.TestCase):
                 "health", "operational_diagnostics", "list_jobs", "get_job_status", "get_job_evidence",
                 "get_artifact", "methodology_context", "maintenance_status", "github_context", "memory_context",
                 "memory_suggest", "skill_context"})
-            self.assertEqual(set(tools["skill_context"]["inputSchema"]["properties"]), {"name"})
+            self.assertEqual(set(tools["skill_context"]["inputSchema"]["properties"]), {"name", "explicit"})
             for name, item in tools.items():
                 self.assertEqual(item["annotations"]["readOnlyHint"], name not in mutations)
             self.assertEqual(set(tools["github_context"]["inputSchema"]["properties"]), {"repository", "numbers"})
@@ -1323,8 +1323,12 @@ class AuthTests(unittest.TestCase):
             diagnostic.skill_context.assert_not_called()
             reply = client.post("/mcp", headers=headers, json=request).json()["result"]
             self.assertEqual(json.loads(reply["content"][0]["text"]), guide)
-            diagnostic.skill_context.assert_called_once_with(guide["name"])
-            diagnostic.skill_context.side_effect = lambda name: self.flag.unlink() or guide
+            diagnostic.skill_context.assert_called_once_with(guide["name"], explicit=False)
+            request["params"]["arguments"]["explicit"] = True
+            reply = client.post("/mcp", headers=headers, json=request).json()["result"]
+            self.assertEqual(json.loads(reply["content"][0]["text"]), guide)
+            diagnostic.skill_context.assert_called_with(guide["name"], explicit=True)
+            diagnostic.skill_context.side_effect = lambda name, **kwargs: self.flag.unlink() or guide
             reply = client.post("/mcp", headers=headers, json=request).json()["result"]
             self.assertTrue(reply["isError"])
             self.assertIn("DENIED", reply["content"][0]["text"])

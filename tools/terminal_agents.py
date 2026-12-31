@@ -20,7 +20,9 @@ def terminal_context(local, root, revision):
 
 def instructions(adapter, revision):
     return (f"{adapter}\nComprueba que luchtar --methodology muestra el SHA {revision}. "
-            "Si difiere, detente e informa. No copies instrucciones al proyecto.")
+            "Si difiere, detente e informa. No copies instrucciones al proyecto. "
+            "Consulta luchtar skills y usa luchtar skills --automatic NOMBRE para una guía del catálogo. "
+            "Reserva luchtar skills NOMBRE para una petición explícita del operador.")
 
 
 def interactive(name, tools, local, root, revision):
@@ -303,6 +305,8 @@ def native_request(options, prompt, probe):
     allowed = ["luchtar --methodology", "luchtar memory read", "luchtar skills", "luchtar integrations"]
     if options.tool == "claude":
         require(model.startswith("claude-"), "Usa el identificador exacto del modelo de Claude.")
+        # Claude matches exact commands by default. Only these two read-only parsers accept arguments.
+        allowed += ["luchtar memory read *", "luchtar skills *"]
         command = ["claude", "-p", *common, "--verbose", "--strict-mcp-config", "--no-session-persistence",
                    "--permission-mode", "acceptEdits" if options.edit else "default", "--permission-prompts", "none",
                    "--allowedTools", *[f"Bash({s})" for s in allowed]]
@@ -416,8 +420,6 @@ def delegate(argv, tools, local, root, revision):
         require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}", options.model), "Identificador de modelo inválido.")
         require(grants(tools, tool), "Autoriza las delegaciones de esta CLI desde Integraciones.")
         env = tools.terminal_environment()
-        if tool == "codex" and os.environ.get("CODEX_HOME"):
-            env["CODEX_HOME"] = os.environ["CODEX_HOME"]
         project, entry, prompt = handoff(options, local, root, revision, env, tools)
         require(tools.agent_session(provider, lambda args: tools.probe(args, cwd="/")),
                 "Sesión sin confirmar. Revisa Integraciones.")

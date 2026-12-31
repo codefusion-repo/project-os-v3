@@ -303,13 +303,13 @@ def _job_projects(paths, owners):
 
 
 def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None, status=None,
-                     activity=False, project=None, include_projects=True):
+                     activity=False, project=None, include_projects=True, agent=None, origin=None):
     size = 10
     queue = Jobs(state, read_only=True) if os.path.lexists(state / "jobs.sqlite3") else None
     projects, owners, paths = _monitor_projects(queue if include_projects else None, actor, project is not None)
     associations = _job_projects(paths, owners)
     history = []
-    for record in maintenance_records(maintenance.store):
+    for record in (maintenance_records(maintenance.store) if maintenance else ()):
         req = record["request"]
         history.append({"job_id": req["id"], "type": "maintenance", "state": record["state"],
                         "label": req["action"], "cwd": None, "created_at": date(record["updated_at"]),
@@ -319,6 +319,9 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
         return row["created_at"], row["type"], row["job_id"]
 
     def matches(row):
+        for key, expected in (("agent", agent), ("origin", origin)):
+            if expected and (key not in row.keys() or row[key] != expected):
+                return False
         if kind and kind != row["type"] or status and status != row["state"]:
             return False
         if activity and row["state"] not in {"QUEUED", "RUNNING", "ACCEPTED"}:
@@ -358,6 +361,35 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
             "more": (page + 1) * size < total,
             "running": running, "unconfirmed": unconfirmed, "slots": SLOT_LIMIT,
             "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
+
+
+def attach_projects(result, queue, actor):
+    """Use the same current unambiguous checkout membership as the monitor."""
+    rows = [r for r in result.get("jobs", [result]) if r.get("cwd")]
+    if rows and "PROJECT_OS_JOB_EVIDENCE" not in os.environ:
+        _, owners, _ = _monitor_projects(queue, actor, False)
+        names = _job_projects((r["cwd"] for r in rows), owners)
+        for row in rows:
+            row["project"] = names.get(row["cwd"]) or None
+    return result
+
+
+def local_monitor(root, args):
+    from .memory_local import LOCAL, local_state
+    if root != Path.home() / ".project-os-bridge" or "PROJECT_OS_JOB_EVIDENCE" in os.environ:
+        raise ValueError("INVALID_LOCAL_MONITOR")
+    filters = json.loads(sys.stdin.read(1048576)) if args.page else {}
+    with exclusive_lifecycle():
+        if os.path.lexists(root):
+            raise ValueError("INSTANCE_CHANGED")
+        state = local_state()
+        if args.snapshot:
+            return monitor_snapshot(state, LOCAL, None, **filters)
+        if not args.job or args.maintenance:
+            raise ValueError("JOB_ID_REQUIRED")
+        queue = Jobs(state, read_only=True)
+        result = queue.evidence(LOCAL, args.job, args.stream, args.offset, 8192)
+        return attach_projects(result, queue, LOCAL)
 
 
 def _memory_project(args, jobs, actor, change):
@@ -582,7 +614,7 @@ def main():
             return
         if action == "terminal-jobs":
             try:
-                result = job_cli.execute(args, root, maintenance, instance_owner)
+                result = job_cli.execute(args, root, maintenance, instance_owner, enrich=attach_projects)
             except ValueError as exc:
                 category = str(exc)
                 if not (category.isupper() and len(category) <= 80 and category.replace("_", "").isalnum()):
@@ -606,8 +638,11 @@ def main():
             print(json.dumps(result, ensure_ascii=True))
             return
         if args.local_only:
+            if action == "jobs":
+                print(json.dumps(local_monitor(root, args), ensure_ascii=True))
+                return
             if action != "status":
-                parser.error("--local-only requires status or memory")
+                parser.error("--local-only requires status, jobs or memory")
             print(json.dumps(local_status(root, maintenance)))
             return
         if action == "update-status":
@@ -758,6 +793,7 @@ def main():
                 jobs = Jobs(state, read_only=True)
                 result = (jobs.evidence(verifier.subject, args.job, args.stream, args.offset, 8192) if args.job
                           else jobs.list(verifier.subject, {"state": args.state}, args.cursor, 20))
+                attach_projects(result, jobs, verifier.subject)
                 if args.job and result["terminal"] and "PROJECT_OS_JOB_EVIDENCE" not in os.environ:
                     from .android_sessions import summary
                     info = summary(jobs, result, verify=True)

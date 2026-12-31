@@ -61,6 +61,34 @@ class LocalJobs(unittest.TestCase):
         self.assertTrue(page["has_more"])
         self.assertEqual(self.call("evidence", ident, "--stream", "stdout", "--cursor", "3")["log"]["text"], "ple")
         self.assertTrue(self.call(*args, data=b"sample")["reused"])
+        source = self.home / "sample.txt"
+        source.write_bytes(b"sample")
+        ref = self.call("register-artifact", ident, "sample.txt")["artifact_id"]
+        source.unlink()
+        self.assertEqual(self.call("evidence", ident)["artifacts"][0]["artifact_id"], ref)
+        self.assertTrue(self.call("get-artifact", ref)["verified"])
+        page = self.call("get-artifact", ref, "--cursor", "0", "--limit", "3")
+        self.assertEqual(page["page"]["bytes_base64"], "c2Ft")
+        self.assertFalse(page["verified"])
+        self.assertFalse(self.root.exists())
+
+    def test_standalone_monitor_shares_cli_status_without_a_browser_or_service(self):
+        from project_os_bridge import admin
+        with patch.dict(os.environ, LUCHTAR_TERMINAL_AGENT="codex"):
+            job = self.call("submit", "--key", "demo", "--", "/bin/true")
+        self.assertEqual((job["agent"], job["agent_source"]), ("codex", "declared"))
+        retry = self.call("submit", "--key", "demo", "--agent", "agy", "--", "/bin/true")
+        self.assertEqual((retry["agent"], retry["reused"]), ("codex", True))
+        self.assertEqual(job["origin"], "local")
+        self.assertEqual(self.call("list", "--origin", "local")["jobs"][0]["job_id"], job["job_id"])
+        self.assertEqual(self.call("list", "--agent", "agy")["jobs"], [])
+        prefix = ["admin", "--root", str(self.root), "--local-only", "jobs"]
+        for flags in (["--snapshot", "--page"], ["--job", job["job_id"]]):
+            out = io.StringIO()
+            with patch.object(sys, "argv", prefix + flags), patch("sys.stdin", io.StringIO('{"origin":"local"}')), \
+                    patch.object(admin, "exclusive_lifecycle", nullcontext), redirect_stdout(out):
+                admin.main()
+            self.assertIn(job["job_id"], out.getvalue())
         self.assertFalse(self.root.exists())
 
     def test_invalid_initial_job_and_timeout_then_failure(self):
