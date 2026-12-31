@@ -1893,7 +1893,7 @@ class CleanInstallRegressions(unittest.TestCase):
         self.assertEqual([call.kwargs["edit"] for call in configure.call_args_list], [False, True])
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
                          ["Configurar", "Reconectar", "Verificar", "Desconectar", "Consultar versiones",
-                          "Guías oficiales", "Volver"])
+                          "Delegaciones de ChatGPT", "Guías oficiales", "Volver"])
         verify.assert_called_once()
         disconnect.assert_called_once()
 

@@ -1512,12 +1512,27 @@ class Administration:
             if netlify and os.path.lexists(self.providers.netlify_reference_path()):
                 options.insert(-1, ("pat", "Servicio · PAT en Infisical"))
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
+            if name == "Codex":
+                options.append(("delegate", "Delegaciones de ChatGPT — Autorizar o retirar por proyecto"))
             if github:
                 options.append(("git-versions", "Consultar versiones — git · Instalar o actualizar"))
             info.extend(self.providers.PROVIDER_GUIDANCE[name])
             choice = self.provider_menu(name, options, info)
             if choice in (None, "back"):
                 return
+            if name == "Codex" and choice != "verify":
+                try:
+                    permissions = self.agents.grants(self.providers, "codex")
+                    if choice == "delegate":
+                        self.agents.change_permission(self.providers, name, self.ui, permissions,
+                                                      self.query("memory", "projects"))
+                        continue
+                    if permissions:
+                        self.ui.show(name, ["Retira las delegaciones de Codex antes de cambiar la sesión o la versión."])
+                        continue
+                except (OSError, ValueError, TypeError, KeyError, EOFError, KeyboardInterrupt):
+                    self.ui.show(name, ["Permisos de Codex sin confirmar. Revisa la configuración de delegaciones."])
+                    continue
             last_verification = None
             if choice in ("versions", "git-versions"):
                 if choice == "git-versions":

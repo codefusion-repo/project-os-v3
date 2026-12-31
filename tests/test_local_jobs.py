@@ -77,6 +77,26 @@ class LocalJobs(unittest.TestCase):
         self.assertEqual((failed["state"], failed["exit_code"], failed["cleanup"]), ("FAILED", 1, "confirmed"))
         self.assertEqual(len(self.call("list")["jobs"]), 1)
 
+    def test_restart_consumes_only_pending_work_and_never_replays_a_claim(self):
+        from project_os_bridge.core import Jobs
+        from project_os_bridge.memory_local import LOCAL, local_state
+
+        args = ("submit", "--key", "interrupted", "--", "/bin/touch", "should-not-exist")
+        first = self.call(*args)["job_id"]
+        self.assertEqual(Jobs(local_state()).claim()["id"], first)
+        folder = self.home / "new"
+        next_id = self.call("submit", "--key", "pending", "--cwd", str(folder), "--create-cwd",
+                            "--", "/bin/echo", "recovered")["job_id"]
+        self.assertFalse(folder.exists())
+        self.call("run")
+        observed = self.call("reconcile", first)
+        self.assertEqual((observed["state"], observed["cleanup"]), ("INTERRUPTED", "not_started"))
+        self.assertEqual(self.call(*args)["job_id"], first)
+        self.assertFalse((self.home / "should-not-exist").exists())
+        self.assertEqual(Jobs(local_state()).get(LOCAL, next_id)["state"], "SUCCEEDED")
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(self.call("evidence", next_id, "--stream", "stdout")["log"]["text"], "recovered\n")
+
     def test_cancel_conflict_paging_and_adoption(self):
         from project_os_bridge.memory_local import adopt_projects
 

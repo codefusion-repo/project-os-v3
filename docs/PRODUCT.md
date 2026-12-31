@@ -32,43 +32,54 @@ Para [delegar con el Bridge](../local-bridge/README.md#metodología-común-y-con
 
 ### Matriz de paridad funcional
 
-La unidad de comparación es el resultado verificable de una tarea. Las columnas de terminal incluyen la apertura interactiva. Las filas de delegación indican el comportamiento de esa CLI cuando recibe un encargo de ChatGPT. Un guion indica que esa vía no interviene. La última columna identifica el contrato o la prueba pendiente.
+Cada fila describe el resultado comprobable y su fuente. La apertura usa la [TUI](../tools/administration_tui.py) y el [selector](../tools/select.py). Los encargos delegados usan el [adaptador](../tools/terminal_agents.py). La última columna identifica el [contrato MCP](../local-bridge/src/project_os_bridge/authenticated.py) o el límite de la función. Un guion indica que esa vía no interviene.
 
 - **Real** indica una ejecución con el agente en datos de ensayo. **Sim** identifica una prueba con un doble de la CLI. **Ruta** indica que hay una vía en el código sin acreditar el recorrido completo de ese agente. **Parcial** marca una limitación conocida. **Falta** identifica una operación sin ruta equivalente demostrada.
 - La [evidencia del primer recorrido](https://github.com/codefusion-repo/project-os-v3/issues/326#issuecomment-8257082025) corresponde a `c94ce27`, documentos instalados de `aa8bed0`, Antigravity 1.6.7 y Claude simulado. Los casos nuevos deben validarse en la versión integrada. La cobertura del motor no demuestra que cada modelo lo utilice.
+- En el [PR #328](https://github.com/codefusion-repo/project-os-v3/pull/328) se registran el SHA probado y las versiones del recorrido P0. La tarea de desarrollo usa una suma con un término en memoria y otro en un archivo. Se compara la edición con un resultado independiente. La etiqueta Real en una comprobación acredita ese caso concreto.
 
 | Resultado y ruta local | Codex CLI | Claude Code | Antigravity CLI | ChatGPT | Operación MCP o límite |
 |---|---|---|---|---|---|
+| Elegir `codex`, `claude`, `agy` y volver con `exit` | Ruta | Sim | Real | — | Menú principal de la TUI. La sesión interactiva conserva sus propias aprobaciones |
+| Configurar `projects` y `integrations` | Ruta | Ruta | Ruta | — | TUI del operador. El alta de un proyecto y el consentimiento son independientes |
+| Consultar `diagnostics` y `jobs`, ejecutar `qa` y `update` | Ruta | Ruta | Ruta | Parcial | El monitor usa el mismo ID que la terminal y MCP. El alta y la recuperación local son del operador |
+| Generar encargos con `--list`, `--workflow` | Ruta | Ruta | Ruta | Ruta | `continue`, `create`, `implement`, `review_for_close`, `release`. La autorización define dónde termina el trabajo |
+| Preparar `--configure`, `--adopt`, `--prototype` y `--providers` | Ruta | Ruta | Ruta | Parcial | El selector produce instrucciones. Las configuraciones persistentes requieren confirmación |
+| Revisar entorno y servicios | Ruta | Ruta | Ruta | Ruta | Secciones de diagnóstico `host`, `security`, `runtime`, `service`, `network`, `jobs`, `audit` e `integrations`. Algunas exigen runtime verificado |
+| Sesión, permisos y proveedor activo | Ruta | Sim | Ruta | Parcial | Integraciones de `Codex`, `Claude Code`, `Antigravity CLI`, `Git y GitHub` y `Local Bridge`. Identidad de cuenta en #232 |
+| Consulta de GitHub sobre el origen autorizado | Sim | Sim | Sim | Real | `github-read` contrasta el nombre del repositorio. El acceso a otro recurso exige una autorización aparte |
+| Transporte, túnel y vinculación de conversación | — | — | — | Ruta | Exclusivos del acceso remoto de ChatGPT. La terminal local no necesita iniciar una conversación |
 | Apertura y revisión con `--methodology` | Ruta | Sim | Real | Real | `methodology_context` |
-| Recuperar decisiones con `memory` | Ruta | Sim | Real | Real | `memory_context` |
-| Proponer y registrar decisiones | Ruta | Parcial | Parcial | Ruta | `memory_suggest`, `memory_record`. Falta comprobar escritura delegada |
+| Recuperar decisiones con `memory` en un encargo | Real | Sim | Real | Real | `memory_context`. Se comprueba el proyecto, la revisión y los repositorios |
+| Proponer decisiones | Ruta | Ruta | Ruta | Ruta | `memory_suggest`. Validación completa en #332 |
+| Registrar una nota explícita tras un encargo | Real | Sim | Real | Real | `memory_record`. La autorización `record` permite guardar el texto del operador con control de versión |
 | Resolver `skills` y dependencias | Ruta | Parcial | Parcial | Ruta | `skill_context`. Solo se ensayó una guía sintética con Gemini |
 | Consultar `integrations` y diagnósticos | Ruta | Ruta | Parcial | Real | `operational_diagnostics`. Inventario y acceso se comprueban por separado |
 | Contexto de issues y desarrollo con `github` y Git | Ruta | Ruta | Ruta | Real | `github_context`. Validar también PR, CI y permisos de publicación |
-| Encargo delegado con `delegate` o runner nativo | Ruta | Sim | Real | Real | `submit_terminal_job`. Codex conserva su runner. Verificar esfuerzo, cuota y permisos por versión |
-| Comprobaciones posteriores con `--check` | Falta | Sim | Sim | Ruta | Consentimiento específico. La autorización básica no ejecuta scripts posteriores |
+| Encargo delegado con `delegate` | Real | Sim | Real | Real | `submit_terminal_job`. Edición local mediante `edit`, comprobando la base y el permiso |
+| Comprobaciones posteriores con `--check` | Real | Sim | Real | Real | Pasaron `git-diff` y `python-tests`. Queda probar `npm-test`, `npm-build` y `flutter-test` sobre sus proyectos en #335 |
 | Admitir y ejecutar en `jobs` | Ruta | Ruta | Ruta | Real | `submit_terminal_job`. La vía local usa argv y ejecución en primer plano sin instancia |
 | Consultar cola y evidencias | Ruta | Ruta | Ruta | Real | `list_jobs`, `get_job_status`, `get_job_evidence` |
-| Cancelar y recuperar | Ruta | Ruta | Ruta | Parcial | `cancel_job`, `reconcile_job`. Falta interrupción real del servicio |
+| Cancelar y recuperar | Ruta | Ruta | Ruta | Parcial | `cancel_job`, `reconcile_job`. Reinicio del motor en una cola de ensayo, sin interrumpir el servicio operativo |
 | Artefactos con tamaño y huella | Falta | Falta | Falta | Ruta | `register_artifact`, `get_artifact` |
-| QA Android, capturas y simulación | Parcial | Parcial | Parcial | Ruta | `visual_exchange`. Falta canal visual equivalente en terminal |
+| QA Android con `ADB`, capturas y simulación | Parcial | Parcial | Parcial | Ruta | `visual_exchange`. Falta canal visual equivalente en terminal |
 | Entorno, versiones y servicio | Parcial | Parcial | Parcial | Ruta | `health`. El transporte y los túneles son específicos de ChatGPT |
 | Actualización y recuperación local desde la TUI | Ruta | Ruta | Ruta | Ruta | `maintenance_update`, `maintenance_status`, `maintenance_rollback`. Validar en una instalación de prueba |
-| Cuentas en `aws`, `oci`, `gcloud`, `infisical` | Ruta | Parcial | Parcial | Ruta | Verificar el recurso elegido y la denegación de acceso |
-| Publicación con `vercel`, `netlify`, `cloudflare`, `firebase` | Ruta | Parcial | Parcial | Ruta | Verificar cuentas, builds, destino y reversión |
-| Datos y errores con `supabase`, `sentry` | Ruta | Parcial | Parcial | Ruta | Verificar sesión y alcance de los cambios |
-| Entregas con `drive`, `resend`, `play` | Ruta | Parcial | Parcial | Ruta | Comprobar el efecto antes de reintentar |
+| Cuentas en `aws`, `oci`, `gcloud`, `infisical` | Ruta | Parcial | Parcial | Ruta | `AWS CLI v2`, `OCI CLI`, `Google Cloud CLI`, `Infisical`. Verificar el recurso y las denegaciones |
+| Publicación con `vercel`, `netlify`, `cloudflare`, `firebase` | Ruta | Parcial | Parcial | Ruta | `Vercel`, `Netlify`, `Cloudflare`, `Firebase`. Verificar destino y reversión |
+| Datos y errores con `supabase`, `sentry` | Ruta | Parcial | Parcial | Ruta | `Supabase`, `Sentry`. Verificar sesión y alcance de los cambios |
+| Entregas con `drive`, `resend`, `play` | Ruta | Parcial | Parcial | Ruta | `Google Drive`, `Resend`, `Google Play`. Comprobar el efecto antes de reintentar |
 | SDK, builds y pruebas de aplicaciones | Ruta | Parcial | Parcial | Ruta | Probar Node, Flutter, Unity, Android y los escenarios descritos abajo |
 
 La [aceptación por superficie](../local-bridge/WSL-VALIDATION.md#aceptación-de-paridad) requiere éxito, denegación y recuperación. Al cambiar la CLI o el catálogo MCP, actualizar esta tabla y la evidencia del [seguimiento principal](https://github.com/codefusion-repo/project-os-v3/issues/326).
 
 ### Jobs de terminal
 
-`luchtar jobs` usa el mismo motor de reservas, procesos y evidencia que el [contrato de Jobs](../local-bridge/README.md#mcp). El resultado se imprime en JSON. El código de salida de la consulta indica si se pudo consultar. Comprueba también `state`, `exit_code` y `cleanup` del Job.
+`luchtar jobs` usa el mismo motor de reservas, procesos y evidencia que el [contrato de Jobs](../local-bridge/README.md#mcp). El resultado se imprime en JSON. El código de salida de la consulta indica si se pudo consultar. Comprueba también `state`, `exit_code` y `cleanup` del Job. La salida 0 indica que la operación se completó, aun si el Job consultado falló. El código 2 indica argumentos o solicitud rechazados. El 1 indica un fallo administrativo. Si se interrumpe el cliente, recupera el ID con la misma clave y entrada antes de volver a ejecutar.
 
 | Operación | Uso |
 |---|---|
-| `submit` | `--key CLAVE [--cwd RUTA_ABSOLUTA] [--label TEXTO] [--stdin] -- PROGRAMA ARGUMENTOS`. La carpeta predeterminada es la actual. stdin admite hasta 16 KiB UTF-8. No hay expansión de shell implícita |
+| `submit` | `--key CLAVE [--cwd RUTA_ABSOLUTA] [--create-cwd] [--label TEXTO] [--stdin] -- PROGRAMA ARGUMENTOS`. La carpeta predeterminada es la actual. `--create-cwd` reserva la ruta y crea solo la última carpeta al despachar. stdin admite hasta 16 KiB UTF-8. No hay expansión de shell implícita |
 | `run` | Sin instancia, procesa en primer plano los Jobs en cola hasta que no pueda tomar más. Consulta `pending` y el estado de cada ID |
 | `list` | `[--state ESTADO] [--label TEXTO] [--cursor N] [--limit N]`. Usa el cursor de la respuesta para continuar |
 | `status` | `ID [--wait SEGUNDOS]` de 0 a 30. Si vence el plazo, consulta el mismo ID |
@@ -77,6 +88,8 @@ La [aceptación por superficie](../local-bridge/WSL-VALIDATION.md#aceptación-de
 | `reconcile` | `ID`. Actualiza la evidencia de limpieza tras una interrupción. Verifica los efectos externos antes de repetir |
 
 Sin instancia se usa la base privada del operador local. El proceso de primer plano puede atender varias reservas. Termina o cancela lo pendiente antes del alta del Bridge. Su instalación conserva la base local anterior, sin importar esos Jobs en la nueva instancia. Con instancia configurada se consulta la cola de su propietario. La admisión exige el servicio disponible y el acceso habilitado. El cliente no inicia otro worker ni reactiva una instancia detenida. Un Job de terminal no puede invocar esta interfaz recursivamente. Un envío local no recibe el vínculo privado de una conversación.
+
+Conserva el ID si vence la espera. `REQUEST_KEY_CONFLICT` indica una entrada diferente con la misma clave. Ante `WORKER_UNAVAILABLE` o `MAINTENANCE_BUSY_OR_UNCONFIRMED`, revisa el servicio y el monitor antes de reintentar. `INTERRUPTED` exige comprobar los efectos externos. La recuperación no vuelve a ejecutar el proceso interrumpido. Una limpieza sin confirmar conserva la reserva. Los Jobs de terminal comparten los límites, la exclusión por checkout y la protección del canal Android. El control visual se valida por separado en #335.
 
 ### Guías compartidas entre Browser Chat y los agentes de terminal
 

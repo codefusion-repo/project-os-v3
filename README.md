@@ -80,11 +80,11 @@ Necesitas ChatGPT web con permiso para servidores MCP personalizados, una organi
 
 ### Delegar desde ChatGPT
 
-Para usar Claude Code o Antigravity CLI sin interacción, primero vincula el proyecto a ChatGPT. En **Integraciones → agente → Delegaciones de ChatGPT**, selecciona el proyecto y revisa sus repositorios antes de autorizar. El proveedor podrá procesar archivos, decisiones privadas y tareas de ese proyecto. La CLI puede editar archivos y consumir cuota. Autoriza solo en tu entorno dedicado.
+Para delegar en Codex CLI, Claude Code o Antigravity CLI, vincula el proyecto a ChatGPT. En **Integraciones → agente → Delegaciones de ChatGPT**, selecciona el proyecto y revisa sus repositorios. La autorización básica permite leer archivos y decisiones del proyecto. El proveedor puede recibir ese contenido y consumir cuota. Usa tu entorno dedicado.
 
-Al autorizar, puedes marcar comprobaciones posteriores de Git, Python, npm o Flutter. Por defecto quedan vacías. Los scripts del proyecto pueden ejecutar código modificado con tus permisos. Marca solo los que quieras permitir en todos los repositorios del proyecto. Para cambiar la lista retira y renueva la autorización.
+Puedes autorizar por separado la edición local, el registro de una nota de memoria y las comprobaciones de Git, GitHub, Python, npm y Flutter. Todos los extras están desmarcados inicialmente. Cada encargo debe pedirlos expresamente. Los scripts pueden ejecutar código modificado con tus permisos. Marca solo los que quieras permitir en todos los repositorios del proyecto. Para cambiar la lista, retira y renueva la autorización.
 
-Indica a ChatGPT el agente, modelo, esfuerzo, objetivo y las comprobaciones que debe pedir. Pídele que revise el resultado del Job. Si falta sesión, cuota o permiso, resuelve el bloqueo antes de repetirlo. El menú permite retirar el permiso para nuevos encargos. Si cambia el proyecto, retira el permiso anterior y vuelve a autorizar. Los Jobs activos siguen su curso. El permiso es específico de `luchtar delegate` y no restringe el acceso general de Local Bridge a la terminal.
+Indica a ChatGPT el agente, modelo, esfuerzo, objetivo y operaciones permitidas. Pídele que revise el resultado del Job. Si cambia la cuenta o la composición del proyecto, retira y renueva los permisos. Retirar un permiso evita nuevos encargos. Para parar un proceso en curso cancela su Job y verifica la limpieza. Este control cubre `luchtar delegate`. La terminal general de Local Bridge conserva su alcance.
 
 ### Probar un Job desde ChatGPT
 
@@ -138,7 +138,7 @@ Abre **Integraciones** para conectar una cuenta. En **Herramientas de compilaci�
 
 **Sin iniciar sesión**, revisa **Entorno y diagnóstico → SDKs y herramientas de build**. Si `node` figura **en PATH**, Ubuntu lo encuentra. Consulta su versión en **Integraciones → Herramientas de compilación → Node.js / npm / npx → Verificar**. Si falta, elige **Configurar**.
 
-Usa cuentas dedicadas y los campos ocultos de cada proveedor. En **Git y GitHub**, **Agregar cuenta** autoriza GitHub CLI y **Editar autor Git** configura los commits. Activa el modo autónomo en **Integraciones → Codex → Configurar** solo si autorizas delegaciones sin confirmación con acceso completo como usuario de Ubuntu.
+Usa cuentas dedicadas y los campos ocultos de cada proveedor. En **Git y GitHub**, **Agregar cuenta** autoriza GitHub CLI y **Editar autor Git** configura los commits. El comando de delegación de Codex usa una sesión acotada sin necesitar acceso completo. Activa el modo autónomo en **Integraciones → Codex → Configurar** solo si autorizas delegaciones sin confirmación con acceso completo como usuario de Ubuntu.
 
 Si se necesitan paquetes de Ubuntu, revisa el plan y confirma en Windows. Vuelve a **Configurar** en la TUI. Nunca introduzcas allí una contraseña administrativa.
 

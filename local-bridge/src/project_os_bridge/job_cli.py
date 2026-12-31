@@ -19,6 +19,7 @@ def add_commands(commands):
     submit.add_argument("--key", required=True)
     submit.add_argument("--label")
     submit.add_argument("--cwd", default=os.getcwd())
+    submit.add_argument("--create-cwd", action="store_true", help="Create the final directory at dispatch")
     submit.add_argument("--stdin", action="store_true", help="Read up to 16 KiB of UTF-8 input")
     submit.add_argument("command", nargs=argparse.REMAINDER)
     actions.add_parser("run", help="Drain the standalone queue in the foreground")
@@ -61,7 +62,7 @@ def operate(args, queue, actor):
 
 def submit(args, queue, actor, payload):
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    return queue.submit(actor, command, args.cwd, args.key, payload, args.label)
+    return queue.submit(actor, command, args.cwd, args.key, payload, args.label, create_cwd=args.create_cwd)
 
 
 def execute(args, root, maintenance, owner):

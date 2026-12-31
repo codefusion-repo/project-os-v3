@@ -3315,7 +3315,7 @@ def disconnect_oci(ui, profile="DEFAULT", snapshots=None):
 
 def agent_session(provider, run):
     code, output = run(list(provider["verify"]))
-    if code or provider["tool"] == "agy":
+    if code or provider["tool"] in ("codex", "agy"):
         return code == 0
     try:
         return json.loads(output).get("loggedIn") is True

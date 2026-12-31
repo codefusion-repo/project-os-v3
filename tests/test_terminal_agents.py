@@ -159,8 +159,9 @@ class Agents(unittest.TestCase):
         local.git_document.return_value = "Adapter"
         return local
 
-    def invoke(self, tool="claude", model="claude-test", task=TASK, local=None, check=None):
+    def invoke(self, tool="claude", model="claude-test", task=TASK, local=None, check=None, extra=()):
         args = [tool, "--revision", REVISION, "--base", BASE, "--model", model, "--effort", "medium"]
+        args.extend(extra)
         if check:
             args += ["--check", check]
         self.out, self.err = io.StringIO(), io.StringIO()
@@ -177,11 +178,94 @@ class Agents(unittest.TestCase):
         process.stdin.close = Mock()
         return popen, process
 
+    def test_codex_uses_catalog_session_and_explicit_sandbox(self):
+        self.grant("codex")
+        catalog = [{"slug": "gpt-demo", "supported_reasoning_levels": [{"effort": "medium"}]}]
+        self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, ""), (0, json.dumps(catalog))]
+        with patch.object(self.agents, "run_codex", return_value="DONE") as run:
+            self.assertEqual(self.invoke("codex", "gpt-demo"), 0, self.err.getvalue())
+            _, command, prompt, env = run.call_args.args
+            self.assertEqual(command[:2], ["codex", "exec"])
+            self.assertIn("--ephemeral", command)
+            self.assertIn("--ignore-user-config", command)
+            self.assertIn("read-only", command)
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertIn(TASK["objective"], prompt)
+            self.assertNotIn(TASK["objective"], command)
+            self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, ""), (0, json.dumps(catalog))]
+            self.assertEqual(self.invoke("codex", "gpt-other"), 1)
+            self.probe.side_effect = [(0, json.dumps(PROJECT)), (1, "expired")]
+            self.assertEqual(self.invoke("codex", "gpt-demo"), 1)
+            run.assert_called_once()
+
+    def test_effective_codex_policy_must_match_before_accepting_output(self):
+        options = Mock(model="gpt-demo", effort="medium", edit=True)
+        lines = [f"workdir: {Path.cwd()}", "model: gpt-demo", "provider: openai", "approval: on-request",
+                 "sandbox: workspace-write [workdir, /tmp, $TMPDIR]", "reasoning effort: medium", "session id: local"]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.agents.check_codex_header(options, lines)
+        self.assertEqual(json.loads(out.getvalue())["observed_effort"], "medium")
+        for index, bad in enumerate(["workdir: /other", "model: other", "provider: unknown", "approval: never",
+                                     "sandbox: danger-full-access", "reasoning effort: low", "user"]):
+            with self.subTest(index=index), self.assertRaises(self.agents.DelegationError):
+                self.agents.check_codex_header(options, lines[:index] + [bad] + lines[index + 1:])
+        options.edit = False
+        with self.assertRaises(self.agents.DelegationError):
+            self.agents.check_codex_header(options, lines)
+
+    def test_new_grants_do_not_expand_existing_access(self):
+        self.grant()
+        self.probe.return_value = (0, json.dumps(PROJECT))
+        with patch.object(self.agents, "run_agent") as run:
+            for extra in ("--edit", "--record"):
+                self.assertEqual(self.invoke(extra=[extra]), 1)
+            self.assertEqual(self.invoke(task={**TASK, "memory": {"summary": "example"}}), 1)
+            self.assertEqual(self.invoke(check="github-read"), 1)
+            run.assert_not_called()
+
+    def test_operator_note_is_written_only_after_success_and_never_sent_to_model(self):
+        grant = {**self.agents.project_scope(PROJECT), "operations": ["record", "edit"],
+                 "checks": ["github-read"]}
+        self.agents.save_grants(setup, "claude", {}, {"Demo": grant})
+        note = {"summary": "OPERATOR_ONLY", "expected_version": 1, "request_key": "two"}
+        scope = (0, json.dumps(PROJECT))
+        with patch.object(self.agents, "run_agent", return_value="DONE") as run:
+            for result in ("other/app", "demo/app"):
+                self.probe.side_effect = [scope, (0, '{"loggedIn":true}'), scope, (0, json.dumps({"nameWithOwner": result})),
+                                          scope, (0, '{"version":2}')]
+                code = self.invoke(task={**TASK, "memory": note}, extra=["--edit", "--record"], check="github-read")
+                self.assertEqual(code, int(result != "demo/app"))
+                self.assertIn("acceptEdits", run.call_args.args[1])
+                self.assertNotIn("OPERATOR_ONLY", str(run.call_args))
+                self.assertNotIn("OPERATOR_ONLY", self.out.getvalue())
+                last = self.probe.call_args
+                if code:
+                    self.assertEqual(last.args[0][-1], "https://github.com/demo/app")
+                    self.assertNotIn("LUCHTAR_MEMORY_BINDING", last.kwargs["env"])
+                    self.assertNotIn("DONE", self.out.getvalue())
+                else:
+                    self.assertEqual(last.args[0], ["luchtar", "memory", "write"])
+                    self.assertEqual(json.loads(last.kwargs["input_text"]), note)
+                    self.assertIn('"memory_version": 2', self.out.getvalue())
+
+    def test_codex_menu_grants_are_independent_and_protect_session_changes(self):
+        self.admin.query = Mock(return_value={"projects": [PROJECT]})
+        self.ui.menu.side_effect = ["delegate", 0, ["edit", "record", "git-diff"], "disconnect", "back"]
+        self.ui.confirm.return_value = True
+        with patch.object(setup, "native_detect", return_value="Instalado"), \
+                patch.object(setup, "native_session_state", return_value="Sesión verificada"), \
+                patch.object(setup, "native_disconnect") as logout:
+            self.admin.native("Codex")
+            logout.assert_not_called()
+        self.assertFalse(self.agents.grants(setup, "claude"))
+        self.assertFalse(self.agents.grants(setup, "agy"))
+        self.assertEqual(self.agents.grants(setup, "codex")["Demo"]["operations"], ["edit", "record"])
+
     def test_claude_job_uses_stdin_and_checks_result(self):
         self.grant()
         self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, '{"loggedIn":true}')]
         init = {"type": "system", "subtype": "init", "cwd": str(Path.cwd()), "model": "claude-test",
-                "permissionMode": "acceptEdits"}
+                "permissionMode": "default"}
         result = {"type": "result", "subtype": "success", "is_error": False, "result": "914"}
         popen, process = self.simulate([init, {"type": "assistant", "message": {"model": "claude-test"}}, result])
         self.assertEqual(self.invoke(), 0, self.err.getvalue())
@@ -267,7 +351,7 @@ class Agents(unittest.TestCase):
     def test_errors_permission_denials_and_model_drift_are_never_success(self):
         self.grant()
         init = {"type": "system", "subtype": "init", "cwd": str(Path.cwd()), "model": "claude-test",
-                "permissionMode": "acceptEdits"}
+                "permissionMode": "default"}
         ok = {"type": "result", "subtype": "success", "is_error": False, "result": "PRIVATE"}
         for events in [[init, dict(ok, is_error=True)], [init, dict(ok, permission_denials=["Read"])],
                        [dict(init, permissionMode="bypassPermissions"), ok], [dict(init, effort="high"), ok], [init],

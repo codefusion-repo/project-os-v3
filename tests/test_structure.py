@@ -53,6 +53,24 @@ class Structure(unittest.TestCase):
             self.assertTrue(any(f"`{tool}`" in row[-1] for row in rows), tool)
         for command in (*selector.ADMIN_COMMANDS, *selector.NATIVE_COMMANDS):
             self.assertTrue(any(f"`{command}`" in row[0] for row in rows), command)
+        agents = selector.load_tool("terminal_agents")
+        for name in (*selector.LABELS, *agents.CHECKS, *agents.OPERATIONS):
+            self.assertIn(f"`{name}`", matrix)
+        for name in selector.load_tool("provider_setup").INTEGRATIONS:
+            self.assertIn(f"`{name}`", matrix)
+
+        # Inspect the actual menu and diagnostic sections without starting a TUI or a service.
+        ui = ast.parse((ROOT / "tools/administration_tui.py").read_text())
+        menu = next(call.args[1] for call in ast.walk(ui) if isinstance(call, ast.Call)
+                    and len(call.args) > 1 and isinstance(call.args[0], ast.Constant)
+                    and call.args[0].value == "Menú principal")
+        for key, _ in ast.literal_eval(menu):
+            self.assertIn(f"`{key}`", matrix)
+        diagnostics = ast.parse((package / "diagnostics.py").read_text())
+        sections = next(node.value.slice for node in diagnostics.body if isinstance(node, ast.Assign)
+                        and ast.unparse(node.targets[0]) == "Section")
+        for section in ast.literal_eval(sections):
+            self.assertIn(f"`{section}`", matrix)
         # Exercise the actual parser using only UI dependencies.
         import argparse
         import sys
