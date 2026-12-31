@@ -36,11 +36,12 @@ Cada fila describe el resultado comprobable y su fuente. La apertura usa la [TUI
 
 - **Real** indica una ejecución con el agente en datos de ensayo. **Sim** identifica una prueba con un doble de la CLI. **Ruta** indica que hay una vía en el código sin acreditar el recorrido completo de ese agente. **Parcial** marca una limitación conocida. **Falta** identifica una operación sin ruta equivalente demostrada.
 - La [evidencia del primer recorrido](https://github.com/codefusion-repo/project-os-v3/issues/326#issuecomment-8257082025) corresponde a `c94ce27`, documentos instalados de `aa8bed0`, Antigravity 1.6.7 y Claude simulado. Los casos nuevos deben validarse en la versión integrada. La cobertura del motor no demuestra que cada modelo lo utilice.
-- En el [PR #328](https://github.com/codefusion-repo/project-os-v3/pull/328) se registran el SHA probado y las versiones del recorrido P0. La tarea de desarrollo usa una suma con un término en memoria y otro en un archivo. Se compara la edición con un resultado independiente. La etiqueta Real en una comprobación acredita ese caso concreto.
+- En [`04bda90`](https://github.com/codefusion-repo/project-os-v3/commit/04bda906978ba7189e35387f5d701cb9a48849a4) se probaron Codex CLI 0.180.0 y Antigravity CLI 1.6.7 reales. Claude Code se simuló. La apertura usó la TUI en una terminal virtual, selección de carpeta automatizada y datos de ensayo. En delegación, cada agente leyó un término de la memoria y otro de un archivo, corrigió una función y superó la prueba independiente. El operador aportó la nota de memoria, registrada después de las comprobaciones.
+- Codex informó `gpt-6.2-sol`, esfuerzo `medium`, `on-request` y `workspace-write`. Antigravity informó `gemini-helium-medium` y `request-review`. Se comprobó `medium` antes del turno, sin confirmar el esfuerzo de forma independiente durante la ejecución. Los permisos temporales y las bases de ensayo se retiraron. El [PR #328](https://github.com/codefusion-repo/project-os-v3/pull/328) detalla los límites del ensayo. Una prueba real acredita ese recorrido concreto.
 
 | Resultado y ruta local | Codex CLI | Claude Code | Antigravity CLI | ChatGPT | Operación MCP o límite |
 |---|---|---|---|---|---|
-| Elegir `codex`, `claude`, `agy` y volver con `exit` | Ruta | Sim | Real | — | Menú principal de la TUI. La sesión interactiva conserva sus propias aprobaciones |
+| Elegir `codex`, `claude`, `agy` y volver con `exit` | Real | Sim | Real | — | Menú principal de la TUI. La sesión interactiva conserva sus propias aprobaciones |
 | Configurar `projects` y `integrations` | Ruta | Ruta | Ruta | — | TUI del operador. El alta de un proyecto y el consentimiento son independientes |
 | Consultar `diagnostics` y `jobs`, ejecutar `qa` y `update` | Ruta | Ruta | Ruta | Parcial | El monitor usa el mismo ID que la terminal y MCP. El alta y la recuperación local son del operador |
 | Generar encargos con `--list`, `--workflow` | Ruta | Ruta | Ruta | Ruta | `continue`, `create`, `implement`, `review_for_close`, `release`. La autorización define dónde termina el trabajo |
@@ -49,7 +50,7 @@ Cada fila describe el resultado comprobable y su fuente. La apertura usa la [TUI
 | Sesión, permisos y proveedor activo | Ruta | Sim | Ruta | Parcial | Integraciones de `Codex`, `Claude Code`, `Antigravity CLI`, `Git y GitHub` y `Local Bridge`. Identidad de cuenta en #232 |
 | Consulta de GitHub sobre el origen autorizado | Sim | Sim | Sim | Real | `github-read` contrasta el nombre del repositorio. El acceso a otro recurso exige una autorización aparte |
 | Transporte, túnel y vinculación de conversación | — | — | — | Ruta | Exclusivos del acceso remoto de ChatGPT. La terminal local no necesita iniciar una conversación |
-| Apertura y revisión con `--methodology` | Ruta | Sim | Real | Real | `methodology_context` |
+| Apertura y revisión con `--methodology` | Real | Sim | Real | Real | `methodology_context` |
 | Recuperar decisiones con `memory` en un encargo | Real | Sim | Real | Real | `memory_context`. Se comprueba el proyecto, la revisión y los repositorios |
 | Proponer decisiones | Ruta | Ruta | Ruta | Ruta | `memory_suggest`. Validación completa en #332 |
 | Registrar una nota explícita tras un encargo | Real | Sim | Real | Real | `memory_record`. La autorización `record` permite guardar el texto del operador con control de versión |
@@ -57,7 +58,7 @@ Cada fila describe el resultado comprobable y su fuente. La apertura usa la [TUI
 | Consultar `integrations` y diagnósticos | Ruta | Ruta | Parcial | Real | `operational_diagnostics`. Inventario y acceso se comprueban por separado |
 | Contexto de issues y desarrollo con `github` y Git | Ruta | Ruta | Ruta | Real | `github_context`. Validar también PR, CI y permisos de publicación |
 | Encargo delegado con `delegate` | Real | Sim | Real | Real | `submit_terminal_job`. Edición local mediante `edit`, comprobando la base y el permiso |
-| Comprobaciones posteriores con `--check` | Real | Sim | Real | Real | Pasaron `git-diff` y `python-tests`. Queda probar `npm-test`, `npm-build` y `flutter-test` sobre sus proyectos en #335 |
+| Comprobaciones posteriores con `--check` | Real | Sim | Real | Real | Pasaron `git-diff` y `python-tests`. La consulta de GitHub usó un doble en el encargo. Queda probar `npm-test`, `npm-build` y `flutter-test` sobre sus proyectos en #335 |
 | Admitir y ejecutar en `jobs` | Ruta | Ruta | Ruta | Real | `submit_terminal_job`. La vía local usa argv y ejecución en primer plano sin instancia |
 | Consultar cola y evidencias | Ruta | Ruta | Ruta | Real | `list_jobs`, `get_job_status`, `get_job_evidence` |
 | Cancelar y recuperar | Ruta | Ruta | Ruta | Parcial | `cancel_job`, `reconcile_job`. Reinicio del motor en una cola de ensayo, sin interrumpir el servicio operativo |
