@@ -1,4 +1,5 @@
 """Objective repository and distribution document checks, not agent behavior."""
+import ast
 import re
 import unittest
 import unicodedata
@@ -31,6 +32,55 @@ class Structure(unittest.TestCase):
         for name in ("bug.yml", "feature.yml", "config.yml"):
             self.assertTrue((ROOT / ".github/ISSUE_TEMPLATE" / name).is_file())
         self.assertTrue((ROOT / ".github/PULL_REQUEST_TEMPLATE.md").is_file())
+
+    def test_functional_matrix_classifies_every_mcp_tool_and_cli_family(self):
+        from test_select import selector
+
+        product = (ROOT / "docs/PRODUCT.md").read_text()
+        matrix, jobs = product.split("### Matriz de paridad funcional\n", 1)[1].split("### Jobs de terminal\n", 1)
+        rows = [line.split("|")[1:-1] for line in matrix.splitlines() if line.startswith("| ")][1:]
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertEqual(len(row), 6)
+            for column in row[1:5]:
+                self.assertIn(column.strip(), {"Real", "Sim", "Ruta", "Parcial", "Falta", "—"})
+        package = ROOT / "local-bridge/src/project_os_bridge"
+        tree = ast.parse((package / "authenticated.py").read_text())
+        tools = {node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and any(isinstance(d, ast.Call) and ast.unparse(d.func) == "mcp.tool" for d in node.decorator_list)}
+        self.assertTrue(tools)
+        for tool in tools:
+            self.assertTrue(any(f"`{tool}`" in row[-1] for row in rows), tool)
+        for command in (*selector.ADMIN_COMMANDS, *selector.NATIVE_COMMANDS):
+            self.assertTrue(any(f"`{command}`" in row[0] for row in rows), command)
+        agents = selector.load_tool("terminal_agents")
+        for name in (*selector.LABELS, *agents.CHECKS, *agents.OPERATIONS):
+            self.assertIn(f"`{name}`", matrix)
+        for name in selector.load_tool("provider_setup").INTEGRATIONS:
+            self.assertIn(f"`{name}`", matrix)
+
+        # Inspect the actual menu and diagnostic sections without starting a TUI or a service.
+        ui = ast.parse((ROOT / "tools/administration_tui.py").read_text())
+        menu = next(call.args[1] for call in ast.walk(ui) if isinstance(call, ast.Call)
+                    and len(call.args) > 1 and isinstance(call.args[0], ast.Constant)
+                    and call.args[0].value == "Menú principal")
+        for key, _ in ast.literal_eval(menu):
+            self.assertIn(f"`{key}`", matrix)
+        diagnostics = ast.parse((package / "diagnostics.py").read_text())
+        sections = next(node.value.slice for node in diagnostics.body if isinstance(node, ast.Assign)
+                        and ast.unparse(node.targets[0]) == "Section")
+        for section in ast.literal_eval(sections):
+            self.assertIn(f"`{section}`", matrix)
+        # Exercise the actual parser using only UI dependencies.
+        import argparse
+        import sys
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(package.parent), *sys.path]):
+            from project_os_bridge import job_cli
+            parser = argparse.ArgumentParser()
+            actions = job_cli.add_commands(parser.add_subparsers()).choices
+        names = re.findall(r"^\| `([a-z]+(?:-[a-z]+)*)` \|", jobs.split("\n### ", 1)[0], re.M)
+        self.assertEqual(set(names), set(actions))
 
     def test_methodology_is_self_contained(self):
         shared = (ROOT / 'PROJECT_OS.md').read_text()

@@ -763,6 +763,64 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(client.get("https://127.0.0.1:8765/mcp").status_code, 401)
             self.assertEqual(client.get("https://127.0.0.1:19443/mcp").status_code, 429)
 
+    def test_terminal_mcp_and_monitor_share_jobs_across_worker_restart(self):
+        import argparse
+        from contextlib import nullcontext
+        from project_os_bridge import job_cli
+        from project_os_bridge.admin import monitor_snapshot
+        from project_os_bridge.maintenance import Maintenance
+        from project_os_bridge.worker import run_pending
+
+        jobs = Jobs(self.root)
+        folder = self.root / "checkout"
+        folder.mkdir()
+        service = Maintenance(self.root, folder)
+        owner = Mock(state_dir=self.root, subject=SUBJECT)
+        parser = argparse.ArgumentParser()
+        job_cli.add_commands(parser.add_subparsers())
+
+        def local(*argv):
+            options = parser.parse_args(["terminal-jobs", *argv])
+            options.local_only = False
+            with patch.object(job_cli, "prepared_unit"), patch.object(job_cli, "snapshot",
+                    return_value={"active": "active", "pending_job": False}), \
+                    patch.object(service, "locked", nullcontext), patch.object(service, "current", return_value=None):
+                return job_cli.execute(options, root, service, lambda _: owner)
+
+        def call(name, **arguments):
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}}
+            headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25",
+                       "Authorization": "Bearer " + self.token()}
+            response = client.post("https://127.0.0.1:8765/mcp", json=request, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            return json.loads(response.json()["result"]["content"][0]["text"])
+
+        # Local admission precedes any MCP session. No user account or tunnel is required in the test.
+        with patch.dict(os.environ, {"HOME": str(self.root), "PATH": "/usr/bin:/bin"}, clear=True):
+            root = Path.home() / ".project-os-bridge"
+            first = local("submit", "--cwd", str(folder), "--key", "from-terminal", "--agent", "codex",
+                          "--", "/bin/echo", "alpha")
+            ident = first["job_id"]
+            with TestClient(build_http_app(self.verifier, jobs, limit=20)) as client:
+                self.assertEqual(call("get_job_status", job_id=ident)["state"], "QUEUED")
+                self.assertEqual(call("submit_terminal_job", cwd=str(folder), command=["/bin/echo", "alpha"],
+                                      request_key="from-terminal")["job_id"], ident)
+                other = call("submit_terminal_job", cwd=str(folder), command=["/bin/echo", "beta"],
+                             request_key="from-chat")["job_id"]
+                self.assertEqual({item["job_id"] for item in local("list")["jobs"]}, {ident, other})
+                filtered = call("list_jobs", filters={"origin": "local", "agent": "codex"})
+                self.assertEqual([row["job_id"] for row in filtered["jobs"]], [ident])
+                self.assertEqual(filtered["jobs"][0]["agent_source"], "declared")
+                self.assertEqual([row["job_id"] for row in local("list", "--origin", "chatgpt")["jobs"]], [other])
+                run_pending(Jobs(self.root), enabled=lambda: True)
+                run_pending(Jobs(self.root), enabled=lambda: True)
+                self.assertEqual(call("get_job_evidence", job_id=ident, stream="stdout")["log"]["text"], "alpha\n")
+                self.assertEqual(local("evidence", other, "--stream", "stdout")["log"]["text"], "beta\n")
+                snapshot = monitor_snapshot(self.root, SUBJECT, service, include_projects=False)
+                self.assertEqual({row["job_id"]: row["state"] for row in snapshot["jobs"]},
+                                 {ident: "SUCCEEDED", other: "SUCCEEDED"})
+
     def test_rate_limit_and_sanitized_audit(self):
         jobs=Jobs(self.root)
         app=build_http_app(self.verifier,jobs,limit=2)
@@ -940,7 +998,7 @@ class AuthTests(unittest.TestCase):
                 "health", "operational_diagnostics", "list_jobs", "get_job_status", "get_job_evidence",
                 "get_artifact", "methodology_context", "maintenance_status", "github_context", "memory_context",
                 "memory_suggest", "skill_context"})
-            self.assertEqual(set(tools["skill_context"]["inputSchema"]["properties"]), {"name"})
+            self.assertEqual(set(tools["skill_context"]["inputSchema"]["properties"]), {"name", "explicit"})
             for name, item in tools.items():
                 self.assertEqual(item["annotations"]["readOnlyHint"], name not in mutations)
             self.assertEqual(set(tools["github_context"]["inputSchema"]["properties"]), {"repository", "numbers"})
@@ -1270,8 +1328,12 @@ class AuthTests(unittest.TestCase):
             diagnostic.skill_context.assert_not_called()
             reply = client.post("/mcp", headers=headers, json=request).json()["result"]
             self.assertEqual(json.loads(reply["content"][0]["text"]), guide)
-            diagnostic.skill_context.assert_called_once_with(guide["name"])
-            diagnostic.skill_context.side_effect = lambda name: self.flag.unlink() or guide
+            diagnostic.skill_context.assert_called_once_with(guide["name"], explicit=False)
+            request["params"]["arguments"]["explicit"] = True
+            reply = client.post("/mcp", headers=headers, json=request).json()["result"]
+            self.assertEqual(json.loads(reply["content"][0]["text"]), guide)
+            diagnostic.skill_context.assert_called_with(guide["name"], explicit=True)
+            diagnostic.skill_context.side_effect = lambda name, **kwargs: self.flag.unlink() or guide
             reply = client.post("/mcp", headers=headers, json=request).json()["result"]
             self.assertTrue(reply["isError"])
             self.assertIn("DENIED", reply["content"][0]["text"])

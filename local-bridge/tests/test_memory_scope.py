@@ -94,6 +94,19 @@ class MemoryScopeTests(unittest.TestCase):
         change.assert_not_called()
         self.assertEqual(before, self.jobs.db.read_bytes())
 
+    def test_job_scope_reports_membership_without_decisions_or_binding(self):
+        self.write(self.front)
+        access = self.chat(self.ref)
+        web = self.checkout("web", "git@github.com:Team/Frontend.git")
+        args = SimpleNamespace(operation="scope", repository=None)
+        with chdir(web), patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "fixture",
+                                                 "LUCHTAR_MEMORY_BINDING": access.binding}):
+            self.assertEqual(admin.project_memory(args, "alice", self.root),
+                             {**access.describe(), "revision": access.revision})
+            self.register([WEB])
+            with self.assertRaisesRegex(ValueError, "MEMORY_PROJECT_REQUIRED"):
+                admin.project_memory(args, "alice", self.root)
+
     def test_checkout_overrides_neither_repository_nor_git_environment(self):
         web = self.checkout("web", "git@github.com:Team/Frontend.git")
         back = self.checkout("api", "https://github.com/team/backend.git")
@@ -131,6 +144,61 @@ class MemoryScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "VERSION_CONFLICT"):
             self.write(self.front, request_key="stale")
         check_idle_jobs(self.root)
+
+    def test_browser_and_three_terminals_share_a_history_but_not_a_second_project(self):
+        import io
+        browser = self.chat(self.ref)
+        front = self.checkout("front", "https://github.com/team/frontend.git")
+        back = self.checkout("back", "https://github.com/team/backend.git")
+        self.register([OTHER], "Separate")
+        other = self.scope(OTHER)
+        self.write(other, summary="Hidden elsewhere")
+        clients = {"browser": None, "codex": front, "claude": back, "agy": front}
+
+        def call(client, operation, payload=None, **filters):
+            if client == "browser":
+                if operation == "write":
+                    return memory.record(self.jobs, browser, memory.Entry(**payload), surface="mcp")
+                if operation == "suggest":
+                    return memory.suggest(self.jobs, browser, memory.Excerpts(**payload))
+                if "query" in filters:
+                    limit = filters.pop("limit", None)
+                    filters = {"search": memory.Search(**filters), "limit": limit}
+                return self.read(browser, **filters)
+            # Interactive and Job-bound sessions use the same terminal adapter.
+            env = {} if client == "codex" else {"LUCHTAR_MEMORY_BINDING": browser.binding,
+                                                 "PROJECT_OS_JOB_EVIDENCE": "demo"}
+            options = dict.fromkeys(("repository", "query", "depth", "max_tokens", "expand",
+                                     "after", "topic", "version", "limit"))
+            args = SimpleNamespace(operation=operation, **{**options, **filters})
+            data = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()))
+            with chdir(clients[client]), patch.dict(os.environ, env), data, patch("sys.stdin", data):
+                return admin.project_memory(args, "alice", self.root)
+
+        for i, source in enumerate(clients):
+            entry = dict(expected_version=i, request_key=source, summary=f"Formato {source}",
+                         topic="policy", kind="decision", related=[i] if i else [])
+            self.assertEqual(call(source, "write", entry)["version"], i + 1)
+            for target in clients:
+                with self.subTest(source=source, target=target):
+                    self.assertTrue(call(target, "write", entry)["reused"])
+                    read = call(target, "read", version=i + 1)
+                    self.assertEqual(read["entries"][0]["summary"], entry["summary"])
+                    self.assertEqual(call(target, "read", topic="policy")["entries"][0]["version"], i + 1)
+                    self.assertEqual(len(call(target, "read", after=i)["entries"]), 1)
+                    with self.assertRaisesRegex(ValueError, "VERSION_CONFLICT"):
+                        call(target, "write", {**entry, "request_key": "stale"})
+        call("browser", "write", dict(expected_version=4, request_key="release", summary="Se permite desplegar",
+                                      topic="release", kind="decision"))
+        preview = dict(fragments=["No se permite desplegar"],
+                       selections=[dict(fragment=0, topic="release", kind="decision")])
+        for client in clients:
+            result = call(client, "read", query="agy", expand=True, depth=3, limit=5)
+            self.assertTrue({1, 2, 3, 4}.issubset(e["version"] for e in result["entries"]))
+            self.assertNotIn("Hidden elsewhere", json.dumps(result))
+            self.assertEqual(call(client, "suggest", preview)["candidates"][0]["review"], "possible_conflict")
+            self.assertEqual(call(client, "read")["version"], 5)
+        self.assertEqual(self.read(other)["version"], 1)
 
     def test_source_tags_are_not_selectors(self):
         with self.assertRaisesRegex(ValueError, "SOURCE_AMBIGUOUS"):

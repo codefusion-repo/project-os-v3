@@ -107,6 +107,9 @@ def load_tool(name, *, relative=None):
         module.policy = load_tool("distribution", relative="local-bridge/src/project_os_bridge/distribution.py")
     exec(compile(source, str(path), 'exec'), module.__dict__)
     return module
+ADMIN_COMMANDS = ("memory", "jobs")
+NATIVE_COMMANDS = ("aws", "oci", "gcloud", "play", "firebase", "supabase", "vercel", "sentry", "netlify",
+                   "cloudflare", "infisical", "integrations", "skills", "github", "drive", "resend", "delegate")
 SOURCE_VERSION = None
 SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
 LABELS = {
@@ -932,9 +935,13 @@ def configure_project(project, config, args):
 
 
 def memory_command(*args, expected_local=None):
+    return admin_command("memory", *args, expected_local=expected_local)
+
+
+def admin_command(action, *args, expected_local=None):
     revision = project_local.managed_revision(ROOT, clean=True)
     if not revision:
-        raise InputError("La memoria requiere la instalación verificada de Luchtar.")
+        raise InputError("Usa la instalación verificada de Luchtar para esta operación.")
     provider = load_tool("provider_setup")
     instance = Path.home() / ".project-os-bridge"
     local = not os.path.lexists(instance)
@@ -944,20 +951,23 @@ def memory_command(*args, expected_local=None):
         # A damaged installation must never open an unrelated local history.
         python = provider.bridge_runtime(ROOT)
         if not python:
-            raise InputError("Revisa la instalación del Bridge antes de acceder a su memoria.")
+            raise InputError("Revisa la instalación del Bridge antes de acceder a sus datos.")
         command = [str(python), "-I", "-B", "-m", "project_os_bridge.admin"]
     else:
         command = provider.local_source_command(ROOT, revision, "project_os_bridge.admin", sys.executable)
         command.append("--local-only")
-    return [*command, "--root", str(instance), "memory", *args]
+    return [*command, "--root", str(instance), action, *args]
 
 
 def show_skills(provider, args):
-    if len(args) > 1:
-        print("Uso: luchtar skills [NOMBRE]", file=sys.stderr)
+    automatic = args[:1] == ["--automatic"]
+    if automatic:
+        args = args[1:]
+    if len(args) > 1 or automatic and not args:
+        print("Uso: luchtar skills [[--automatic] NOMBRE]", file=sys.stderr)
         return 2
     try:
-        result = provider.skill_context(args[0]) if args else provider.skill_catalog()
+        result = provider.skill_context(args[0], automatic=automatic) if args else provider.skill_catalog()
     except (OSError, ValueError, RecursionError) as exc:
         errors = {
             "SKILL_DEPENDENCY_UNAVAILABLE": "Falta una guía obligatoria o está desactivada. Revisa Guías oficiales.",
@@ -981,14 +991,22 @@ def main(argv=None):
             return admin.hold_adb_change(argv[1])
         except (OSError, ValueError, subprocess.SubprocessError):
             return 1
-    if argv[:1] == ['memory']:
+    if argv and argv[0] in ADMIN_COMMANDS:
         try:
-            return subprocess.call(memory_command(*argv[1:]))
+            if argv[0] == "memory":
+                return subprocess.call(memory_command(*argv[1:]))
+            command = admin_command("terminal-jobs", *argv[1:])
+            provider = load_tool("provider_setup")
+            provider.activate_native_paths(ROOT)
+            env = provider.terminal_environment()
+            initiator = os.environ.get("LUCHTAR_TERMINAL_AGENT")
+            if initiator in ("codex", "claude", "agy"):
+                env["LUCHTAR_TERMINAL_AGENT"] = initiator
+            return subprocess.call(command, env=env)
         except (OSError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
-    if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "supabase", "vercel", "sentry", "netlify", "cloudflare",
-                            "infisical", "integrations", "skills", "github", "drive", "resend"):
+    if argv and argv[0] in NATIVE_COMMANDS:
         revision = project_local.managed_revision(ROOT, clean=True)
         if not revision:
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
@@ -998,6 +1016,8 @@ def main(argv=None):
         if argv[0] == "skills":
             return show_skills(provider, argv[1:])
         provider.activate_native_paths(ROOT)
+        if argv[0] == "delegate":
+            return load_tool("terminal_agents").delegate(argv[1:], provider, project_local, ROOT, revision)
         if argv[0] in ("drive", "resend"):
             module = "drive_delivery" if argv[0] == "drive" else "resend"
             return subprocess.call([*provider.local_source_command(
@@ -1024,10 +1044,12 @@ def main(argv=None):
                 return load_tool("play_publish").command(argv[1:], provider, verifier)
             return provider.play_command(argv[1:])
         if argv[0] == "integrations":
+            if len(argv) == 4 and argv[1] == "--adb":
+                return provider.adb_check(argv[2], argv[3])
             if len(argv) == 3 and argv[1] == "--verify":
                 return provider.integration_verify(ROOT, argv[2])
             if argv[1:]:
-                print(f"Uso: {provider.LAUNCHER_NAME} integrations [--verify PROVEEDOR]", file=sys.stderr)
+                print(f"Uso: {provider.LAUNCHER_NAME} integrations [--verify PROVEEDOR | --adb SERIAL TRANSPORT_ID]", file=sys.stderr)
                 return 2
             print(json.dumps(provider.integration_inventory(ROOT), ensure_ascii=False))
             return 0
@@ -1065,8 +1087,9 @@ def main(argv=None):
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='preparar un prototipo con implement')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
-    parser.epilog = (f'Inventario: {prog} integrations. Guías: {prog} skills [NOMBRE]. '
-                     f'AWS: {prog} aws --profile NOMBRE --verify. '
+    parser.epilog = (f'Inventario: {prog} integrations. Guías: {prog} skills [[--automatic] NOMBRE]. '
+                     f'Agentes: Codex, Claude Code y Antigravity CLI. {prog} delegate {{codex,claude,agy}} --help. '
+                     f'AWS: {prog} aws --profile NOMBRE --verify [--bucket NOMBRE]. '
                      f'OCI: {prog} oci --profile NOMBRE --verify [--compartment-id OCID]. '
                      f'Infisical: {prog} infisical --accounts | --verify user | [--account NOMBRE] --verify machine '
                      f'[--projectId ID --env ENTORNO --path RUTA]. '

@@ -47,8 +47,19 @@ TUNNEL = {"tool": "tunnel-client", "release": "tunnel-client"}
 LAUNCHER_NAME = "luchtar"
 
 
+def terminal_environment():
+    # Keep session locations and the Job binding without forwarding ambient service tokens.
+    allowed = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "TZ",
+               "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+               "GH_CONFIG_DIR", "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME",
+               "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING"}
+    return {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LC_")}
+
+
 def native_environment(args):
     tool = Path(args[0]).name
+    if tool in {"claude", "agy"}:
+        return terminal_environment()
     if tool == "vercel":
         env = installer_environment(Path.home())
         if "--global-config" in args:
@@ -105,7 +116,9 @@ def native_environment(args):
     }
     if tool in credential_overrides:
         # Administrative session actions must not silently select an ambient token or destination.
-        env = {key: value for key, value in os.environ.items() if key not in credential_overrides[tool]}
+        # Keep the explicit key exclusions as a second guard on the minimal Codex environment.
+        source = terminal_environment() if tool == "codex" else os.environ
+        env = {key: value for key, value in source.items() if key not in credential_overrides[tool]}
         if tool == "netlify":
             env["NETLIFY_USE_LEGACY_AUTH_STORAGE"] = "1"
         elif tool == "firebase":
@@ -335,6 +348,12 @@ NATIVE = {
                    "apt": "gh"},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
               "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex"},
+    "Claude Code": {"tool": "claude", "verify": ("claude", "auth", "status"),
+                    "login": ("claude", "auth", "login"), "logout": ("claude", "auth", "logout"),
+                    "installer": "https://claude.ai/install.sh"},
+    "Antigravity CLI": {"tool": "agy", "verify": ("agy", "--no-server", "login", "--status"),
+                        "login": ("agy", "login", "--no-browser"), "logout": ("agy", "logout"),
+                        "installer": "https://antigravity.google/cli/install.sh"},
     "Supabase": {"tool": "supabase", "release": "supabase"},
     "Vercel": {"tool": "vercel", "package": "vercel"},
     "Cloudflare": {"tool": "wrangler", "package": "wrangler"},
@@ -356,7 +375,8 @@ NATIVE = {
 }
 
 # Administrative navigation only. The terminal can use any native tool.
-INTEGRATIONS = ("Git y GitHub", "Codex", "Local Bridge", "Infisical", "Resend",
+TERMINAL_AGENTS = ("Claude Code", "Antigravity CLI")
+INTEGRATIONS = ("Git y GitHub", "Codex", *TERMINAL_AGENTS, "Local Bridge", "Infisical", "Resend",
                 "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Sentry",
                 "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Google Play", "ADB")
 
@@ -369,6 +389,12 @@ PROVIDER_GUIDANCE = {
     "Codex": (
         "Configurar prepara la ejecución autónoma en WSL dedicado antes del login opcional.",
         "Verificar consulta la sesión. Comprueba permisos efectivos, modelo y esfuerzo en cada Job."),
+    "Claude Code": (
+        "Inicia sesión con tu cuenta de Anthropic en el flujo oficial de Claude Code.",
+        "El plan gratuito de Claude no incluye acceso a Claude Code."),
+    "Antigravity CLI": (
+        "Abre el enlace de Google y pega el código únicamente en la terminal de Antigravity.",
+        "La cuota depende de tu cuenta y del modelo. Consulta /usage dentro de la CLI."),
     "Local Bridge": (
         "Prepara AuthKit y el usuario dedicado en WorkOS Connect; habilita CIMD.",
         "Resource Indicator: URL MCP pública exacta del conector. Clave runtime del túnel: Read + Use.",
@@ -2879,12 +2905,18 @@ def aws_command(args):
     profile = args[1] if args[:1] == ["--profile"] and len(args) >= 3 else ""
     operation = args[2:]
     verify = operation == ["--verify"]
+    bucket = operation[2] if len(operation) == 3 and operation[:2] == ["--verify", "--bucket"] else None
+    if bucket is not None:
+        # Only ordinary bucket names. No access point aliases, ARNs or directory buckets.
+        verify = (re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) is not None
+                  and ".." not in bucket and not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", bucket)
+                  and not bucket.endswith(("--x-s3", "-s3alias", "--ol-s3", ".mrap", "--table-s3")))
     api = (len(operation) in (2, 4)
            and all(re.fullmatch("[a-z][a-z0-9-]*", word) for word in operation[:2])
            and operation[0] not in {"configure", "login", "logout", "sso", "sso-oidc", "history"}
            and (len(operation) == 2 or (operation[2] == "--cli-input-json" and operation[3].startswith("{"))))
     if not aws_profile_name(profile) or not (verify or api):
-        print("Uso: luchtar aws --profile NOMBRE --verify | SERVICIO OPERACIÓN [--cli-input-json OBJETO]",
+        print("Uso: luchtar aws --profile NOMBRE --verify [--bucket NOMBRE] | SERVICIO OPERACIÓN [--cli-input-json OBJETO]",
               file=sys.stderr)
         return 2
     directory = Path.home() / ".aws"
@@ -2906,6 +2938,15 @@ def aws_command(args):
             if reason or not native_ini_unchanged(snapshots):
                 print("AWS: " + (reason or "configuración modificada durante la verificación"), file=sys.stderr)
                 return 1
+            if bucket is not None:
+                code, _, error = cloud_probe(
+                    ["aws", "s3api", "head-bucket", "--profile", profile, "--bucket", bucket,
+                     "--expected-bucket-owner", settings["sso_account_id"]], env=env, timeout=20)
+                if code or not native_ini_unchanged(snapshots):
+                    print("AWS: " + (error or "acceso al bucket sin confirmar"), file=sys.stderr)
+                    return 1
+                print("AWS_BUCKET_VERIFIED")
+                return 0
             if verify:
                 print("AWS_STS_IDENTITY_VERIFIED")
                 return 0
@@ -3289,6 +3330,37 @@ def disconnect_oci(ui, profile="DEFAULT", snapshots=None):
     return True
 
 
+def agent_session(provider, run):
+    code, output = run(list(provider["verify"]))
+    if code or provider["tool"] in ("codex", "agy"):
+        return code == 0
+    try:
+        return json.loads(output).get("loggedIn") is True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def agent_quota(tool, run):
+    """An explicit check only. A group observation is neither a reservation nor a model guarantee."""
+    if tool != "agy":
+        return "unknown"
+    try:
+        code, raw = run(["agy", "--no-server", "usage", "--json"])
+        if not code:
+            groups = json.loads(raw)["command"]["data"]["groups"]
+            fractions = [b["remaining_fraction"] for g in groups if g["name"] == "Gemini Models"
+                         for b in g["buckets"]]
+            if fractions and all(type(f) in (int, float) and 0 <= f <= 1 for f in fractions):
+                if all(f > 0 for f in fractions):
+                    return "gemini_available"
+                if not any(fractions):
+                    return "gemini_exhausted"
+                return "gemini_partial"
+    except (KeyError, OSError, TypeError, ValueError, RecursionError):
+        pass
+    return "unknown"
+
+
 def native_session_state(name, provider):
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify", "Cloudflare"}:
         return "Consulta el acceso nativo con Verificar."
@@ -3558,6 +3630,28 @@ def skill_catalog():
         return {"status": "unavailable", "names": []}
 
 
+def resource_check(name, methods):
+    """Publish read checks only, separately from session checks and mutating operations."""
+    launcher = LAUNCHER_NAME
+    special = {
+        "Git y GitHub": ("repository", "github --account LOGIN --repo OWNER/REPO --verify"),
+        "Cloudflare": ("worker", "cloudflare --account ID --worker NOMBRE --verify"),
+        "Netlify": ("site", NETLIFY_VERIFY),
+        "Google Drive": ("folder_capability", "drive verify --owner PERMISSION_ID --folder ID"),
+        "Resend": ("sender_domain", "resend verify --domain-id ID"),
+        "AWS CLI v2": ("bucket", "aws --profile NOMBRE --verify --bucket NOMBRE"),
+        "OCI CLI": ("compartment", "oci --profile NOMBRE --verify --compartment-id OCID"),
+        "ADB": ("transport", "integrations --adb SERIAL TRANSPORT_ID"),
+    }
+    if name in special:
+        scope, command = special[name]
+        return {"scope": scope, "command": f"{launcher} {command}"}
+    for field, scope in (("verify_project", "project"), ("verify_target", "environment_path"),
+                         ("verify_track", "track")):
+        if field in methods[0]:
+            return {"scope": scope, "command": methods[0][field]}
+
+
 def integration_inventory(root, *, which=shutil.which, toolchains=None):
     """Metadata-only observation shared by the TUI, installed launcher and MCP."""
     launcher = LAUNCHER_NAME
@@ -3676,6 +3770,16 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
         else:
             methods = [native_method("native_session", name, provider["tool"])]
         rows[name] = {"tools": available(tools), "authentication": methods}
+        if target := resource_check(name, methods):
+            rows[name]["resource_check"] = {**target, "state": "not_assessed"}
+        if name in ("Codex", *TERMINAL_AGENTS):
+            tool = provider["tool"]
+            rows[name]["agent"] = {
+                "installed": rows[name]["tools"][tool], "session": "not_assessed",
+                "permission_file": configured(config / "delegations" / tool),
+                "authorization": "requires_project_check", "account_identity": None,
+                "quota": "not_assessed", "interactive_job": False,
+            }
     rows["Local Bridge"]["installed_runtime"] = bridge_observer(root) is not None
     rows["Local Bridge"]["local_status"] = local_status
     toolchains = build_toolchains() if toolchains is None else toolchains
@@ -3710,7 +3814,13 @@ def integration_verify(root, name):
     scope = "authentication_or_native_access"
     details = {}
     try:
-        if name == "Sentry":
+        if name in ("Codex", *TERMINAL_AGENTS):
+            scope = "native_session_only"
+            details.update(quota="unknown", account_identity=None, authorization="requires_project_check")
+            if agent_session(NATIVE[name], lambda args: probe(args, cwd="/")):
+                state = "verified"
+                details["quota"] = agent_quota(NATIVE[name]["tool"], lambda args: probe(args, cwd="/"))
+        elif name == "Sentry":
             scope = "local_sessions_only"
             accounts = sentry_accounts()
             if accounts is not None:
@@ -5287,6 +5397,19 @@ def adb_inventory(run):
     return devices
 
 
+def adb_check(serial, transport, *, run=probe):
+    """Check only the selected transport, never reconnect or fall back to a different device."""
+    if not serial or not re.fullmatch("[0-9]{1,20}", transport):
+        return 2
+    device = (adb_inventory(run) or {}).get(serial)
+    matched = bool(device and device.state == "device" and device.transport_id == transport)
+    if matched:
+        code, state = run(["adb", "-t", transport, "get-state"])
+        matched = not code and state.strip() == "device" and (adb_inventory(run) or {}).get(serial) == device
+    print(json.dumps({"scope": "transport", "state": "verified" if matched else "unconfirmed"}))
+    return 0 if matched else 1
+
+
 def select_adb_transport(ui, run, *, endpoint=None, tcp_only=False):
     devices = adb_inventory(run)
     if devices is None:
@@ -5425,6 +5548,16 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
                         "not_authenticated": "No hay sesión de usuario vigente.",
                         "unconfirmed": "Autenticación sin confirmar para el método seleccionado."}[state]])
         return state == "verified"
+    if name in ("Codex", *TERMINAL_AGENTS):
+        ok = agent_session(provider, run)
+        quota = agent_quota(provider["tool"], run) if ok else "unknown"
+        ui.show(name, ["Sesión nativa verificada." if ok else "Sesión sin confirmar. Revisa el acceso en Ubuntu.",
+                       {"gemini_available": "Gemini con cuota disponible en la consulta.",
+                        "gemini_exhausted": "Cuota de Gemini agotada.",
+                        "gemini_partial": "Cuota de Gemini disponible en parte del grupo.",
+                        "unknown": "Cuota sin confirmar."}[quota],
+                       "Comprueba el modelo y la autorización de este proyecto antes de delegar."])
+        return ok
     ok = run(list(provider["verify"]))[0] == 0
     ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
                    "No se confirmó la sesión. Edita la configuración y revisa la conectividad."])
@@ -5953,6 +6086,41 @@ def installer_environment(home):
             "NO_COLOR": "1", "NO_UPDATE_NOTIFIER": "1", "CLOUDSDK_CORE_DISABLE_USAGE_REPORTING": "true"}
 
 
+def install_agent(name, provider, ui):
+    home = Path.home()
+    target = home / ".local/bin" / provider["tool"]
+    if (not os.getuid() or os.getuid() != os.geteuid() or not ubuntu()
+            or os.environ.get("LUCHTAR_CONSOLE") != "1" or not re.search("microsoft.*WSL2", platform.release(), re.I)):
+        ui.show(name, ["Abre Luchtar desde Windows con la cuenta operativa de Ubuntu WSL2."])
+        return False
+    url = provider["installer"]
+    if not ui.confirm("Instalar " + name, [
+            f"Descargar y ejecutar con Bash el instalador oficial de {url}",
+            "Instalación en tu cuenta de Ubuntu sin sudo. Puede actualizar el perfil de shell y el propio agente.",
+            "El inicio de sesión y la autorización para ChatGPT son independientes."]):
+        return False
+    env = installer_environment(home)
+    env["PATH"] = "/usr/bin:/bin"
+    try:
+        with provider_lock():
+            if os.path.lexists(target) or not owned_directory(target.parent, create=True):
+                ui.show(name, ["Revisa ~/.local/bin. Se conserva la instalación existente."])
+                return False
+            # Fetch completely before invoking Bash. Neither stage runs in the user's checkout.
+            response = subprocess.run(
+                ["/usr/bin/curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+                 "--max-filesize", "262144", "--max-time", "45", url],
+                stdin=subprocess.DEVNULL, capture_output=True, cwd=home, env=env, timeout=50, check=True)
+            if not response.stdout.startswith(b"#!/bin/bash") or len(response.stdout) > 262144:
+                raise ValueError()
+            subprocess.run(["/bin/bash"], input=response.stdout, cwd=home, env=env, check=True, timeout=300)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        ui.show(name, ["Instalación sin confirmar. Comprueba la conexión y la versión antes de reintentar."])
+        return False
+    activate_native_paths()
+    return True
+
+
 def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
     if status is None:
         status = native_detect(provider, run=run, which=which)
@@ -5969,6 +6137,15 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
                 return False
             activate_native_paths()
             status = native_detect(provider, run=run, which=which)
+    if name in TERMINAL_AGENTS:
+        if status == "Ausente":
+            if not install_agent(name, provider, ui):
+                return False
+            status = native_detect(provider, run=run, which=which)
+        if status != "Instalado":
+            ui.show(name, ["No se confirmó una versión utilizable en el PATH de Ubuntu."])
+            return False
+        return True
     ui.show(name, [status])
     if status == "Ausente":
         package = provider.get("apt")
@@ -6372,6 +6549,10 @@ if git("show-ref", "--verify", "--hash", "refs/project-os/installed-v1").strip()
     raise SystemExit(2)
 prefix = "local-bridge/src/"
 class Loader(importlib.machinery.SourceFileLoader):
+    def module_command(self, name):
+        loader = sys.orig_argv[sys.orig_argv.index("-c") + 1]
+        return [sys.executable, "-I", "-B", "-c", loader, str(root), revision, name]
+
     def get_code(self, fullname):
         relative = Path(self.path).relative_to(root).as_posix()
         return self.source_to_code(git("show", revision + ":" + relative), self.path)

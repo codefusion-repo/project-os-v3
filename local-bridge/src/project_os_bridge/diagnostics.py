@@ -281,7 +281,7 @@ class Diagnostics:
                 "sqlite_version": numeric_version(sqlite3.sqlite_version),
                 "dedicated_venv": sys.prefix != sys.base_prefix,
                 "native_tools_available": {name: shutil.which(name) is not None for name in
-                                           ("git", "gh", "codex", "infisical", "supabase", "vercel", "adb",
+                                           ("git", "gh", "codex", "claude", "agy", "infisical", "supabase", "vercel", "adb",
                                             "wrangler", "netlify", "firebase", "sentry", "aws", "oci", "gcloud",
                                             "node", "npm", "flutter", "dart", "java", "javac", "sdkmanager", "gradle", "unity",
                                             "project-os-drive", "project-os-resend")},
@@ -383,13 +383,13 @@ class Diagnostics:
         kit, provider = self._provider_catalog()
         return provider["integration_inventory"](kit)
 
-    def skill_context(self, name):
+    def skill_context(self, name, *, explicit=False):
         if self.verifier is None:
             raise PermissionError("DENIED")
         private_directory(self.root)
         private_directory(self.state)
         _, provider = self._provider_catalog()
-        return provider["skill_context"](name, automatic=True)
+        return provider["skill_context"](name, automatic=not explicit)
 
     def collect(self, section):
         if section not in SECTIONS:

@@ -21,6 +21,7 @@ from .android_grants import InstalledGrant, resolve_grant
 from .core import (DB_TIMEOUT, LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT,
                    WORKER_DB_TIMEOUT, checkout_scope, database_busy, now)
 from .credential_output import OutputGuard
+from .job_tracking import delegation
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
 from .process_owner import identity, ordinary_ruleset
@@ -218,6 +219,7 @@ def dispatch(jobs, job, enabled, ruleset=None):
 
     path = jobs.logs / ident
     payload = json.loads(job["input"])
+    prefix = bytearray() if delegation(payload["argv"]) else None
     retained = {"stdout": 0, "stderr": 0}
     capture = dict.fromkeys(retained, 0)
     guards = {name: OutputGuard() for name in retained}
@@ -248,7 +250,7 @@ def dispatch(jobs, job, enabled, ruleset=None):
             # Native clients can preserve structured evidence in the existing Job directory.
             env["PROJECT_OS_JOB_EVIDENCE"] = str(path)
             env["LUCHTAR_MEMORY_BINDING"] = payload.get("memory_binding", "")
-            for key in (ANDROID_FD, VISUAL_FD, "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
+            for key in (ANDROID_FD, VISUAL_FD, "LUCHTAR_TERMINAL_AGENT", "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
                 env.pop(key, None)
             directory = Path(job["cwd"])
             created = None
@@ -361,6 +363,8 @@ def dispatch(jobs, job, enabled, ruleset=None):
                                 stop_requested = "FAILED"
                                 cleanup_deadline = time.monotonic() + 8
                             continue
+                        if prefix is not None and name == "stdout" and len(prefix) < 1024:
+                            prefix.extend(raw[:1024 - len(prefix)])
                         data = raw[:LOG_LIMIT - retained[name]]
                         if data:
                             written = logs[name].write(data)
@@ -423,7 +427,7 @@ def dispatch(jobs, job, enabled, ruleset=None):
         error = "CREDENTIAL_OUTPUT_BLOCKED"
     elif final == "FAILED" and not started:
         error = "OWNER_OR_CWD_CHANGED_BEFORE_START"
-    finish(final, cleanup="confirmed" if started else "not_started", error=error,
+    finish(final, agent_start=prefix, cleanup="confirmed" if started else "not_started", error=error,
            truncated=tuple(capture.values()), **recovered_result(result))
 
 

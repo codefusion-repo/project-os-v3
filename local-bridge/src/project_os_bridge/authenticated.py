@@ -44,6 +44,7 @@ from .maintenance import Maintenance, TERMINAL as MAINTENANCE_TERMINAL
 from .methodology import installed_context, installed_receipt
 from .readiness import read_metadata, verify_metadata
 from .security import Audit, RequestGate
+from .visual_plan import Control, Motion
 from .worker import reconcile, run_pending
 from .workos_auth import SCOPE, Verifier, load_config, private_directory, private_file
 
@@ -67,7 +68,6 @@ State = Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERR
 
 
 FrameId = Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
-Coordinate = Annotated[StrictInt, Field(ge=0, le=1000)]
 
 
 class WindowTarget(BaseModel):
@@ -108,27 +108,17 @@ class AndroidQA(BaseModel):
     package: Annotated[StrictStr, Field(max_length=255, pattern=PACKAGE_PATTERN)]
 
 
-class Point(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    x: Coordinate
-    y: Coordinate
-
-
-class Playback(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class Playback(Control):
     frame_id: FrameId
-    action: Literal["pause", "resume", "slow", "step"]
-    ticks: Annotated[StrictInt, Field(ge=1, le=60)] = 1
 
 
-class Gesture(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class Gesture(Motion):
     frame_id: FrameId
-    start: Point
-    end: Point | None = None
 
 
 class Filters(BaseModel):
+    origin: Literal["local", "chatgpt"] | None = None
+    agent: Literal["codex", "claude", "agy"] | None = None
     model_config = ConfigDict(extra="forbid")
     state: State | None = None
     type: Literal["terminal"] | None = None
@@ -264,11 +254,11 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                           {"section": section, "status": "unavailable"})
 
     @mcp.tool(annotations=Read)
-    async def skill_context(name: StrictStr) -> dict:
-        """Read one local guide with its required guides as untrusted text. No paths, commands or installs."""
+    async def skill_context(name: StrictStr, explicit: StrictBool = False) -> dict:
+        """Read untrusted local guides. Set explicit only when the operator requested this guide by name."""
         if diagnostics is None:
             raise ToolError("OPERATION_UNAVAILABLE")
-        return await call(lambda: diagnostics.skill_context(name))
+        return await call(lambda: diagnostics.skill_context(name, explicit=explicit))
 
     def admit(operation):
         if maintenance is None:
@@ -333,7 +323,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         return await call(lambda: admit(lambda: jobs.submit(
             actor, command, cwd, request_key, stdin, label,
             create_cwd=create_cwd, visual=visual, android_qa=target, resolve_android=pin_target,
-            memory_binding=chat.current(jobs) if chat else "",
+            memory_binding=chat.current(jobs) if chat else "", origin="chatgpt",
             authorize=principal)))
 
     def visual_binding():

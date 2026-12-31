@@ -11,6 +11,7 @@ import sqlite3
 import uuid
 
 if __package__:
+    from . import job_tracking
     from .private_paths import private_directory, private_file
 else:
     # The stopped-unit coordinator also checks the queue with host Python.
@@ -250,6 +251,8 @@ class Jobs:
             "id", "cwd", "mode", "label", "state", "created_at", "started_at", "ended_at",
             "exit_code", "signal", "error", "cleanup", "last_observed_at")}
         result["job_id"] = result.pop("id")
+        if "origin" in row.keys() and row["origin"]:
+            result.update({key: row[key] for key in job_tracking.COLUMNS})
         result.update(type="terminal", terminal=row["state"] in TERMINAL, evidence_available=True,
                       cancellation_requested=bool(row["cancel_requested"]))
         if row["state"] == "INTERRUPTED":
@@ -260,7 +263,8 @@ class Jobs:
         return result
 
     def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, create_cwd=False,
-               visual=None, android_qa=None, resolve_android=None, memory_binding=None, authorize=lambda: None):
+               visual=None, android_qa=None, resolve_android=None, memory_binding=None, origin=None,
+               initiator=None, authorize=lambda: None):
         payload = terminal_input(command, cwd, stdin)
         if type(create_cwd) is not bool:
             raise ValueError("INVALID_CREATE_CWD")
@@ -286,7 +290,7 @@ class Jobs:
             if existing:
                 if existing["input_digest"] != fingerprint:
                     raise ValueError("REQUEST_KEY_CONFLICT")
-                return {**self.status(existing), "reused": True}
+                return {**self.status(self.owned(conn, actor, existing["id"])), "reused": True}
 
         if android_qa is not None and resolve_android is not None:
             # Never reselect hardware on replay or hold a write lock over ADB.
@@ -329,6 +333,8 @@ class Jobs:
                             stdin_bytes,label,state,created_at) VALUES (?,?,?,?,?,?,?,?,?,'QUEUED',?)""",
                          (ident, actor, request_key, fingerprint, str(directory), json.dumps(payload),
                           payload["mode"], len(stdin.encode()) if stdin is not None else 0, label, now()))
+            if origin is not None:
+                job_tracking.admit(conn, ident, origin, payload["argv"], initiator)
             self.event(conn, ident, "QUEUED")
             return {**self.status(self.owned(conn, actor, ident)), "reused": False}
 
@@ -336,7 +342,9 @@ class Jobs:
     def owned(conn, actor, ident):
         if not ID.fullmatch(ident):
             raise ValueError("INVALID_JOB_ID")
-        row = conn.execute("SELECT * FROM jobs WHERE id=? AND principal=?", (ident, actor)).fetchone()
+        columns, join = job_tracking.join(conn)
+        row = conn.execute("SELECT jobs.*" + columns + " FROM jobs" + join + " WHERE jobs.id=? AND principal=?",
+                           (ident, actor)).fetchone()
         if row is None:
             raise ValueError("JOB_NOT_FOUND")
         return row
@@ -360,7 +368,14 @@ class Jobs:
             clauses.append("sequence<?")
             args.append(cursor)
         with self.transaction(write=False) as conn:
-            rows = conn.execute("SELECT * FROM jobs WHERE " + " AND ".join(clauses)
+            columns, join = job_tracking.join(conn)
+            for key in ("origin", "agent"):
+                if filters.get(key) is not None:
+                    if not join:
+                        return {"jobs": [], "next_cursor": None}
+                    clauses.append("ctx." + key + "=?")
+                    args.append(filters[key])
+            rows = conn.execute("SELECT jobs.*" + columns + " FROM jobs" + join + " WHERE " + " AND ".join(clauses)
                                 + " ORDER BY sequence DESC LIMIT ?", (*args, limit + 1)).fetchall()
         return {"jobs": [self.status(row) for row in rows[:limit]],
                 "next_cursor": rows[limit - 1]["sequence"] if len(rows) > limit else None}
@@ -369,13 +384,26 @@ class Jobs:
     def monitor(self, actor):
         """Stream one consistent snapshot. The caller consumes it before leaving."""
         with self.transaction(write=False) as conn:
-            rows = conn.execute("""SELECT id AS job_id,'terminal' AS type,cwd,label,state,created_at,started_at,ended_at
-                                   FROM jobs WHERE principal=? ORDER BY created_at DESC,id DESC""", (actor,))
+            columns, join = job_tracking.join(conn)
+            rows = conn.execute("SELECT id AS job_id,'terminal' AS type,cwd,label,state,created_at,started_at,ended_at"
+                                + columns + " FROM jobs" + join + " WHERE principal=? ORDER BY created_at DESC,id DESC",
+                                (actor,))
             reservations = self.reservations(conn)
             scopes = self.reservation_scopes(reservations)
             running = sum(row["state"] == "RUNNING" for row in reservations)
             unconfirmed = sum(row["cleanup"] == "unconfirmed" for row in reservations)
             yield rows, running, unconfirmed, scopes
+
+    @staticmethod
+    def _artifact_refs(conn, ident):
+        return [dict(item) for item in conn.execute(
+            "SELECT id AS artifact_id,name,label,size,sha256 FROM artifacts "
+            "WHERE job_id=? ORDER BY created_at,rowid", (ident,))]
+
+    def list_artifacts(self, actor, ident):
+        with self.transaction(write=False) as conn:
+            self.owned(conn, actor, ident)
+            return {"job_id": ident, "artifacts": self._artifact_refs(conn, ident)}
 
     def evidence(self, actor, ident, stream, cursor, limit):
         if not 0 <= cursor <= LOG_LIMIT or not 1 <= limit <= 16384:
@@ -384,8 +412,7 @@ class Jobs:
             row = self.owned(conn, actor, ident)
             events = [dict(event) for event in conn.execute(
                 "SELECT at,state FROM job_events WHERE job_id=? ORDER BY rowid", (ident,))]
-            artifacts = [dict(item) for item in conn.execute(
-                "SELECT id AS artifact_id,name,label,size,sha256 FROM artifacts WHERE job_id=? ORDER BY created_at", (ident,))]
+            artifacts = self._artifact_refs(conn, ident)
         result = {**self.status(row), "input_sha256": row["input_digest"],
                   "stdin_bytes": row["stdin_bytes"], "events": events, "artifacts": artifacts}
         if row["state"] in TERMINAL:
@@ -566,7 +593,7 @@ class Jobs:
         with self.transaction(write=False, timeout=timeout) as conn:
             return bool(conn.execute("SELECT cancel_requested FROM jobs WHERE id=?", (ident,)).fetchone()[0])
 
-    def finish(self, ident, state, *, cleanup, exit_code=None, signal=None, error=None, truncated=(0, 0)):
+    def finish(self, ident, state, *, cleanup, exit_code=None, signal=None, error=None, truncated=(0, 0), agent_start=None):
         with self.transaction(timeout=WORKER_DB_TIMEOUT) as conn:
             row = conn.execute("SELECT state,cancel_requested FROM jobs WHERE id=?", (ident,)).fetchone()
             if row["state"] != "RUNNING":
@@ -576,6 +603,8 @@ class Jobs:
             conn.execute("""UPDATE jobs SET state=?, ended_at=?, cleanup=?, input=NULL,
                             exit_code=?, signal=?, error=?, stdout_truncated=?,stderr_truncated=? WHERE id=?""",
                          (state, now(), cleanup, exit_code, signal, error, *truncated, ident))
+            if agent_start and not truncated[0] & (LOG_WITHHELD | LOG_INCOMPLETE):
+                job_tracking.record_start(conn, ident, agent_start)
             self.event(conn, ident, state)
         self.notify()
 

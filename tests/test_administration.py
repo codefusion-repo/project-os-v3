@@ -1498,7 +1498,7 @@ class ProductionAdministration(unittest.TestCase):
 
     @patch.object(setup, "prepare_codex", return_value=True)
     def test_catalog_and_native_sessions(self, prepare):
-        self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
+        self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Claude Code", "Antigravity CLI", "Local Bridge",
             "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Sentry",
             "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Google Play", "ADB"})
         self.assertEqual(setup.NATIVE["Infisical"]["verify"], ("infisical", "login", "status"))
@@ -1651,6 +1651,35 @@ class ProductionAdministration(unittest.TestCase):
         self.assertEqual(providers.bridge_local.call_args.args[2:], ("jobs", "--snapshot", "--page"))
         self.assertEqual(providers.bridge_query.call_args.args[2:], ("jobs", "--job", job["job_id"]))
 
+
+    def test_monitor_without_instance_can_filter_origin_and_agent(self):
+        ui = RecordingUI()
+        providers = Mock()
+        admin = tui.Administration(selector, providers, ui=ui)
+        admin.instance = ROOT / "unused-test-instance"
+        admin.admin_command = Mock(return_value=["verified"])
+        job = dict(job_id="a" * 32, type="terminal", label="test", state="SUCCEEDED", cwd="/demo",
+                   created_at="2026-12-08T00:00:00+00:00", started_at=None, agent="agy", origin="local",
+                   requested_model="gemini-medium", requested_effort="medium", observed_model="gemini-medium",
+                   preflight_effort="medium")
+        page = dict(jobs=[job], counts=dict(terminal={}, maintenance={}), running=0, unconfirmed=0,
+                    page=0, slots=7, total=1, more=False, states=dict(terminal=[], maintenance=[]))
+        providers.probe.return_value = (0, json.dumps(page))
+        choices = iter(["agent", "agy", "origin", "local", "back"])
+        def choose(title, options, **kwargs):
+            choice = next(choices)
+            if choice == "back":
+                _, rows = asyncio.run(kwargs["live"](lambda: None))
+                text = dict(rows)[("terminal", job["job_id"])]
+                self.assertIn("Observado gemini-medium / sin confirmar", text)
+                self.assertIn("Esfuerzo previo medium", text)
+            return choice
+        ui.menu = Mock(side_effect=choose)
+        admin.monitor()
+        providers.bridge_query.assert_not_called()
+        filters = json.loads(providers.probe.call_args.kwargs["input_text"])
+        self.assertEqual((filters["agent"], filters["origin"]), ("agy", "local"))
+        admin.admin_command.assert_called_once_with("jobs", "--snapshot", "--page", expected_local=True)
 
     def test_job_monitor_groups_repositories_by_project_even_when_named_all(self):
         ui, providers = Mock(), Mock()
@@ -1893,7 +1922,7 @@ class CleanInstallRegressions(unittest.TestCase):
         self.assertEqual([call.kwargs["edit"] for call in configure.call_args_list], [False, True])
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
                          ["Configurar", "Reconectar", "Verificar", "Desconectar", "Consultar versiones",
-                          "Guías oficiales", "Volver"])
+                          "Delegaciones de ChatGPT", "Guías oficiales", "Volver"])
         verify.assert_called_once()
         disconnect.assert_called_once()
 
@@ -2644,7 +2673,7 @@ class OpenCodex(unittest.TestCase):
         with patch.dict(os.environ):
             setup.use_service_environment(run=lambda _: (0, json.dumps({"type": "as", "data": manager})))
             setup.activate_native_paths(self.admin.root)
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
             launched = self.launch.call_args.kwargs["env"]
             self.assertEqual(launched["PATH"], os.environ["PATH"])
             self.assertEqual({name: launched.get(name) for name in sessions}, sessions)
@@ -2693,7 +2722,7 @@ class OpenCodex(unittest.TestCase):
             (config / "configstore" / name).touch(mode=0o600)
         self.ui.menu.return_value = "start"
         with patch.dict(os.environ, XDG_CONFIG_HOME=str(config), SENTRY_CONFIG_DIR=""):
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
             command = self.launch.call_args.args[0]
             roots, = [arg.partition("=")[2] for arg in command if arg.startswith("sandbox_workspace_write.writable_roots=")]
             self.assertCountEqual(json.loads(roots), [str(config / name) for name in names])
@@ -2705,7 +2734,7 @@ class OpenCodex(unittest.TestCase):
             (config / "netlify").rmdir()
             (config / "netlify").symlink_to(config / "gh")
             (config / "gcloud" / ".git").mkdir()
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
             self.assertFalse(any("writable_roots" in arg for arg in self.launch.call_args.args[0]))
 
     def test_no_provider_roots_for_missing_clients_or_redirected_configuration(self):
@@ -2722,11 +2751,11 @@ class OpenCodex(unittest.TestCase):
     def test_unverified_or_empty_adapter_never_starts_a_bare_session(self):
         self.ui.menu.return_value = "start"
         self.revision.return_value = None
-        self.admin.open_codex()
+        self.admin.open_agent("Codex")
         self.document.assert_not_called()
         self.revision.return_value = "b" * 40
         self.document.return_value = " "
-        self.admin.open_codex()
+        self.admin.open_agent("Codex")
         self.launch.assert_not_called()
         self.assertIn("Terminal Agent", self.ui.show.call_args.args[1][0])
 
@@ -2737,7 +2766,7 @@ class OpenCodex(unittest.TestCase):
         self.ui.menu.side_effect = ["org/app", "manual"]
         self.ui.entry.return_value = str(folder)
         for _ in range(2):
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
             self.assertEqual(self.launch.call_args.kwargs["cwd"], folder)
         self.assertEqual(self.launch.call_count, 2)
 
@@ -2745,7 +2774,7 @@ class OpenCodex(unittest.TestCase):
         self.ui.menu.side_effect = [None, "back", "manual", "manual", "manual"]
         self.ui.entry.side_effect = ["", str(self.home / "missing"), str(self.admin.root)]
         for _ in range(5):
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
         self.launch.assert_not_called()
         self.assertEqual(self.ui.show.call_count, 2)
 
@@ -2753,11 +2782,11 @@ class OpenCodex(unittest.TestCase):
         self.ui.menu.return_value = "start"
         with patch.object(tui.shutil, "which", return_value=None), \
                 patch.object(setup, "prepare_native_tool", return_value=False) as install:
-            self.admin.open_codex()
+            self.admin.open_agent("Codex")
         install.assert_called_once()
         self.launch.assert_not_called()
         self.launch.return_value = 1
-        self.admin.open_codex()
+        self.admin.open_agent("Codex")
         self.launch.assert_called_once()
         self.assertIn("Verificar", self.ui.show.call_args.args[1][0])
 
@@ -2779,7 +2808,7 @@ class VisualPresentation(unittest.TestCase):
         first, second = ui.menu.call_args_list
         self.assertEqual(first.args[0], "Menú principal")
         self.assertEqual([key for key, _ in first.args[1]],
-                         ["codex", "projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
+                         ["codex", "claude", "agy", "projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
         self.assertTrue(all(" — " in label for _, label in first.args[1]))
         self.assertEqual(dict(first.args[1])["projects"], "Proyectos — Gestionar la memoria de los agentes")
         self.assertEqual(first.kwargs["descriptions"], [
@@ -3278,6 +3307,23 @@ class IntegrationDiscovery(unittest.TestCase):
         empty = collect()
         self.assertEqual(set(empty["integrations"]), set(setup.INTEGRATIONS))
         self.assertEqual(set(empty["toolchains"]), set(setup.build_toolchains().TOOLS))
+        checks = {k: v["resource_check"] for k, v in empty["integrations"].items() if "resource_check" in v}
+        self.assertEqual(set(checks), set(setup.INTEGRATIONS) - {"Local Bridge", "Codex", *setup.TERMINAL_AGENTS})
+        self.assertEqual(len(checks), 15)
+        self.assertIn("--verify --bucket ", checks["AWS CLI v2"]["command"])
+        self.assertNotIn("profile_identity", {check["scope"] for check in checks.values()})
+        for check in checks.values():
+            self.assertEqual(check["state"], "not_assessed")
+            self.assertTrue(check["command"].startswith("luchtar "))
+            self.assertRegex(check["command"], r"verify|--adb")
+            self.assertNotRegex(check["command"], r"publish|deliver| send |deploy")
+        for agent in ("Codex", *setup.TERMINAL_AGENTS):
+            row = empty["integrations"][agent]["agent"]
+            self.assertFalse(row["installed"])
+            self.assertFalse(row["interactive_job"])
+            self.assertIsNone(row["account_identity"])
+            self.assertEqual(row["session"], row["quota"])
+            self.assertEqual(row["authorization"], "requires_project_check")
         self.assertEqual(empty["integrations"]["Git y GitHub"]["tools"], {"git": True, "gh": False})
         self.assertFalse(empty["integrations"]["ADB"]["tools"]["adb"])
         for name, command in (("Google Drive", "drive"), ("Resend", "resend")):

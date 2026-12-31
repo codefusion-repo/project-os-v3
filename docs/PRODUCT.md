@@ -6,7 +6,7 @@
 
 ## Superficies y estado
 
-Solo Windows confirma las operaciones administrativas. En Ubuntu, la consola gestiona una distribución por ruta. [Local Bridge](../local-bridge/README.md) y Codex ejecutan tareas con el usuario operativo de Linux. El conector de GitHub tiene permisos propios.
+Solo Windows confirma las operaciones administrativas. En Ubuntu, la consola gestiona una distribución por ruta. [Local Bridge](../local-bridge/README.md) y los agentes de terminal ejecutan tareas con el usuario operativo de Linux. El conector de GitHub tiene permisos propios.
 
 En el WSL dedicado selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center, OCI varios perfiles de firma API y Google Cloud y Firebase varias cuentas nativas con selección de proyecto por operación. Supabase, Vercel y Netlify admiten sesiones de CLI aisladas por cuenta. Cloudflare separa los API tokens de Workers por ID de cuenta. Las credenciales de servicio permanecen separadas de las sesiones del operador.
 
@@ -24,14 +24,105 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 `luchtar integrations --verify PROVEEDOR` ejecuta el verificador anunciado por el inventario. Puede consultar al proveedor. Para Local Bridge solo observa la unidad y el mantenimiento. Para Google Drive no realiza entregas. Verifica por separado el permiso del recurso.
 
-### Guías compartidas entre Browser Chat y Codex
+### Agentes de terminal
 
-[Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define la selección para ambos agentes. La [guía de uso](../README.md#guías-oficiales) reúne la oferta por proveedor, la instalación y un ejemplo reproducible. No hace falta actualizar los adaptadores al cambiar el catálogo.
+La [apertura interactiva](../README.md#empezar-con-claude-code-o-antigravity-cli) comparte selector de carpeta, revisión y adaptador. `tools/terminal_agents.py` construye los argumentos nativos. Cada agente conserva su sesión. El inventario separa instalación, sesión, archivo de permisos, autorización vigente y cuota. La verificación explícita consulta el estado nativo. En Antigravity también consulta el grupo Gemini mediante `agy --no-server usage --json`. El grupo puede tener disponibilidad parcial. La cuota de un modelo concreto y la identidad de cuenta siguen sin confirmarse. En Codex y Claude se conserva `unknown` para la cuota.
+
+Para [delegar con el Bridge](../local-bridge/README.md#metodología-común-y-continuidad-de-ejecución), la consola guarda por herramienta los proyectos autorizados, su revisión y sus repositorios en un archivo privado bajo `~/.config/project-os/delegations`. El Job comprueba que el origen, el HEAD, el proyecto y sus repositorios siguen siendo los iniciales y que el permiso sigue vigente. Lo verifica antes de iniciar la CLI, ejecutar cada comprobación, guardar la nota y entregar el resultado. Si cambia el vínculo, se detiene sin entregar la respuesta. Si se revoca durante el encargo, comprueba los cambios, las pruebas y la memoria antes de reintentar. La retirada no deshace efectos anteriores. La lectura de decisiones sigue la ruta normal de memoria del proyecto. Al cambiar la sesión o actualizar desde la consola, se retiran los permisos de esa CLI. Ante un cambio de cuenta externo, revoca y renueva los permisos antes de delegar.
+
+### Matriz de paridad funcional
+
+Cada fila describe el resultado comprobable y su fuente. La apertura usa la [TUI](../tools/administration_tui.py) y el [selector](../tools/select.py). Los encargos delegados usan el [adaptador](../tools/terminal_agents.py). La última columna identifica el [contrato MCP](../local-bridge/src/project_os_bridge/authenticated.py) o el límite de la función. Un guion indica que esa vía no interviene.
+
+- **Real** indica una ejecución con el agente en datos de ensayo. **Sim** identifica una prueba con un doble de la CLI. **Ruta** indica que hay una vía en el código sin acreditar el recorrido completo de ese agente. **Parcial** marca una limitación conocida. **Falta** identifica una operación sin ruta equivalente demostrada.
+- La [evidencia del primer recorrido](https://github.com/codefusion-repo/project-os-v3/issues/326#issuecomment-8257082025) corresponde a `c94ce27`, documentos instalados de `aa8bed0`, Antigravity 1.6.7 y Claude simulado. Los casos nuevos deben validarse en la versión integrada. La cobertura del motor no demuestra que cada modelo lo utilice.
+- En [`04bda90`](https://github.com/codefusion-repo/project-os-v3/commit/04bda906978ba7189e35387f5d701cb9a48849a4) se probaron Codex CLI 0.180.0 y Antigravity CLI 1.6.7 reales. Claude Code se simuló. La apertura usó la TUI en una terminal virtual, selección de carpeta automatizada y datos de ensayo. En delegación, cada agente leyó un término de la memoria y otro de un archivo, corrigió una función y superó la prueba independiente. El operador aportó la nota de memoria, registrada después de las comprobaciones.
+- Codex informó `gpt-6.2-sol`, esfuerzo `medium`, `on-request` y `workspace-write`. Antigravity informó `gemini-helium-medium` y `request-review`. Se comprobó `medium` antes del turno, sin confirmar el esfuerzo de forma independiente durante la ejecución. Los permisos temporales y las bases de ensayo se retiraron. El [PR #328](https://github.com/codefusion-repo/project-os-v3/pull/328) detalla los límites del ensayo. Una prueba real acredita ese recorrido concreto.
+
+| Resultado y ruta local | Codex CLI | Claude Code | Antigravity CLI | ChatGPT | Operación MCP o límite |
+|---|---|---|---|---|---|
+| Elegir `codex`, `claude`, `agy` y volver con `exit` | Real | Sim | Real | — | Menú principal de la TUI. La sesión interactiva conserva sus propias aprobaciones |
+| Configurar `projects` y `integrations` | Ruta | Ruta | Ruta | — | TUI del operador. El alta de un proyecto y el consentimiento son independientes |
+| Consultar `diagnostics` y `jobs`, ejecutar `qa` y `update` | Ruta | Ruta | Ruta | Parcial | El monitor usa el mismo ID que la terminal y MCP. El alta y la recuperación local son del operador |
+| Generar encargos con `--list`, `--workflow` | Ruta | Ruta | Ruta | Ruta | `continue`, `create`, `implement`, `review_for_close`, `release`. La autorización define dónde termina el trabajo |
+| Preparar `--configure`, `--adopt`, `--prototype` y `--providers` | Ruta | Ruta | Ruta | Parcial | El selector produce instrucciones. Las configuraciones persistentes requieren confirmación |
+| Revisar entorno y servicios | Ruta | Ruta | Ruta | Ruta | Secciones de diagnóstico `host`, `security`, `runtime`, `service`, `network`, `jobs`, `audit` e `integrations`. Algunas exigen runtime verificado |
+| Sesión, permisos y proveedor activo | Ruta | Sim | Ruta | Parcial | Integraciones de `Codex`, `Claude Code`, `Antigravity CLI`, `Git y GitHub` y `Local Bridge`. Identidad de cuenta en #232 |
+| Consulta de GitHub sobre el origen autorizado | Sim | Sim | Sim | Real | `github-read` contrasta el nombre del repositorio. El acceso a otro recurso exige una autorización aparte |
+| Transporte, túnel y vinculación de conversación | — | — | — | Ruta | Exclusivos del acceso remoto de ChatGPT. La terminal local no necesita iniciar una conversación |
+| Apertura y revisión con `--methodology` | Real | Sim | Real | Real | `methodology_context` |
+| Recuperar decisiones con `memory` en un encargo | Real | Sim | Real | Real | `memory_context`. Se comprueba el proyecto, la revisión y los repositorios |
+| Proponer decisiones | Ruta | Ruta | Ruta | Ruta | `memory_suggest`. #332 cubre comparación, antecedentes y conflictos con datos de prueba |
+| Registrar una nota explícita tras un encargo | Real | Sim | Real | Real | `memory_record`. La autorización `record` permite guardar el texto del operador con control de versión |
+| Resolver `skills` y dependencias | Real | Sim | Real | Ruta | `skill_context`. Guía sintética y exclusión personalizada. Las dependencias se prueban en el catálogo compartido |
+| Consultar `integrations` y diagnósticos | Real | Sim | Real | Real | `operational_diagnostics`. El ensayo de CLI usó un inventario sintético. El acceso a cuentas se verifica por separado |
+| Contexto de issues y desarrollo con `github` y Git | Ruta | Ruta | Ruta | Real | `github_context`. Validar también PR, CI y permisos de publicación |
+| Encargo delegado con `delegate` | Real | Sim | Real | Real | `submit_terminal_job`. Edición local mediante `edit`, comprobando la base y el permiso |
+| Comprobaciones posteriores con `--check` | Real | Sim | Real | Real | Pasaron `git-diff`, `python-tests`, `npm-test` y `npm-build`. También pasó `flutter-test` con Flame en los tres encargos de ensayo. La consulta `github-read` del proyecto sintético usó un doble |
+| Admitir y ejecutar en `jobs` | Ruta | Ruta | Ruta | Real | `submit_terminal_job`. La vía local usa argv y ejecución en primer plano sin instancia |
+| Consultar cola y evidencias | Ruta | Ruta | Ruta | Real | `list_jobs`, `get_job_status`, `get_job_evidence` |
+| Cancelar y recuperar | Ruta | Ruta | Ruta | Parcial | `cancel_job`, `reconcile_job`. Reinicio del motor en una cola de ensayo, sin interrumpir el servicio operativo |
+| Artefactos con tamaño y huella | Parcial | Sim | Parcial | Real | `register_artifact`, `get_artifact`. El operador recuperó la página y el PNG de cada ensayo por ID. El registro, listado y lectura local se comprobaron desde el controlador de prueba |
+| QA Android con `ADB`, capturas y simulación | Parcial | Sim | Parcial | Real | Plan local para productores cooperativos y `visual_exchange` interactivo en ChatGPT. La observación y grabación de apps instaladas requieren el canal Android autorizado |
+| Entorno, versiones y servicio | Parcial | Parcial | Parcial | Ruta | `health`. El transporte y los túneles son específicos de ChatGPT |
+| Actualización y recuperación local desde la TUI | Ruta | Ruta | Ruta | Ruta | `maintenance_update`, `maintenance_status`, `maintenance_rollback`. Validar en una instalación de prueba |
+| Cuentas en `aws`, `oci`, `gcloud`, `infisical` | Ruta | Parcial | Parcial | Ruta | `AWS CLI v2`, `OCI CLI`, `Google Cloud CLI`, `Infisical`. Verificar el recurso y las denegaciones |
+| Publicación con `vercel`, `netlify`, `cloudflare`, `firebase` | Ruta | Parcial | Parcial | Ruta | `Vercel`, `Netlify`, `Cloudflare`, `Firebase`. Verificar destino y reversión |
+| Datos y errores con `supabase`, `sentry` | Ruta | Parcial | Parcial | Ruta | `Supabase`, `Sentry`. Verificar sesión y alcance de los cambios |
+| Entregas con `drive`, `resend`, `play` | Ruta | Parcial | Parcial | Ruta | `Google Drive`, `Resend`, `Google Play`. Comprobar el efecto antes de reintentar |
+| SDK, builds y pruebas de aplicaciones | Real | Sim | Real | Real | Fuentes de ensayo de Node, Expo y React Native, Flutter y Flame, Unity y Android con Java y Gradle. Cada CLI editó las fuentes. El operador verificó y compiló cada entrega por separado |
+
+La [aceptación por superficie](../local-bridge/WSL-VALIDATION.md#aceptación-de-paridad) requiere éxito, denegación y recuperación. Al cambiar la CLI o el catálogo MCP, actualizar esta tabla y la evidencia del [seguimiento principal](https://github.com/codefusion-repo/project-os-v3/issues/326).
+
+### Verificación de recursos
+
+`luchtar integrations` enumera las comprobaciones de solo lectura en `resource_check`. La consulta inicial deja el estado en `not_assessed`. La plantilla es informativa. Selecciona cuenta y destino antes de ejecutar una lectura concreta. Para AWS el catálogo propone comprobar un bucket de S3 de la cuenta del perfil. En ADB confirma serie y transporte con `adb devices -l` y `luchtar integrations --adb SERIE ID`. Puede iniciar el servidor local.
+
+- [Drive](https://developers.google.com/workspace/drive/api/reference/rest/v3/files) · `luchtar drive verify --owner PERMISSION_ID --folder ID` compara la identidad OAuth y la carpeta activa y exige `canAddChildren`. La selección entre cuentas sigue en #230.
+- [Resend](https://resend.com/docs/api-reference/domains/get-domain) · `luchtar resend verify --domain-id ID` compara el ID y el dominio verificado con el remitente de la sesión. Una clave limitada al envío puede impedir la consulta. No se envía correo. La elección de remitente por cuenta sigue en #231.
+- Google Play · usa la comprobación de paquete y pista con las dos identidades explícitas. La preparación de cuentas en la TUI sigue en #234. No uses una publicación para probar permisos.
+
+### Jobs de terminal
+
+`luchtar jobs` usa el mismo motor de reservas, procesos y evidencia que el [contrato de Jobs](../local-bridge/README.md#mcp). El resultado se imprime en JSON. El código de salida de la consulta indica si se pudo consultar. Comprueba también `state`, `exit_code` y `cleanup` del Job. La salida 0 indica que la operación se completó, aun si el Job consultado falló. El código 2 indica argumentos o solicitud rechazados. El 1 indica un fallo administrativo. Si se interrumpe el cliente, recupera el ID con la misma clave y entrada antes de volver a ejecutar.
+
+| Operación | Uso |
+|---|---|
+| `submit` | `--key CLAVE [--agent AGENTE] [--cwd RUTA_ABSOLUTA] [--create-cwd] [--label TEXTO] [--stdin o --visual-plan CARPETA] -- PROGRAMA ARGUMENTOS`. La carpeta predeterminada es la actual. `--create-cwd` reserva la ruta y crea solo la última carpeta al despachar. stdin admite hasta 16 KiB UTF-8. No hay expansión de shell implícita |
+| `run` | Sin instancia, procesa en primer plano los Jobs en cola hasta que no pueda tomar más. Consulta `pending` y el estado de cada ID |
+| `list` | `[--state ESTADO] [--label TEXTO] [--agent AGENTE] [--origin ORIGEN] [--cursor N] [--limit N]`. Usa el cursor de la respuesta para continuar |
+| `status` | `ID [--wait SEGUNDOS]` de 0 a 30. Si vence el plazo, consulta el mismo ID |
+| `evidence` | `ID [--stream stdout o stderr] [--cursor BYTES] [--limit BYTES]`. Sin stream devuelve metadatos y eventos |
+| `register-artifact` | `ID RUTA [--label TEXTO]`. Registra una copia privada del archivo. Las rutas relativas parten de la carpeta del Job |
+| `list-artifacts` | `ID`. Lista los artefactos de ese Job por orden de registro con ID, nombre, etiqueta, tamaño y SHA-256. Omite rutas y contenido |
+| `get-artifact` | `ID_ARTEFACTO [--cursor BYTES] [--limit BYTES]`. Sin cursor verifica la copia completa. Para páginas comprueba tamaño y SHA-256 al reconstruir |
+| `cancel` | `ID`. Comprueba luego el estado terminal y la limpieza |
+| `reconcile` | `ID`. Actualiza la evidencia de limpieza tras una interrupción. Verifica los efectos externos antes de repetir |
+
+Los filtros aceptan `codex`, `claude` o `agy` y origen `local` o `chatgpt`. La TUI indica a la sesión qué agente abrió. La terminal admite declararlo en `submit`. `agent_source=declared` identifica al solicitante local. `delegate` indica que el comando eligió ese agente. Se conserva el primer origen en reintentos. El monitor y la terminal resuelven el proyecto por pertenencia actual e inequívoca del checkout. No se reconstruyen datos de Jobs anteriores. La cuenta sigue en #232.
+
+Sin instancia se usa la base privada del operador local. El proceso de primer plano puede atender varias reservas. Termina o cancela lo pendiente antes del alta del Bridge. Su instalación conserva la base local anterior, sin importar esos Jobs en la nueva instancia. Con instancia configurada se consulta la cola de su propietario. La admisión exige el servicio disponible y el acceso habilitado. El cliente no inicia otro worker ni reactiva una instancia detenida. Un Job de terminal no puede invocar esta interfaz recursivamente. Un envío local no recibe el vínculo privado de una conversación.
+
+Conserva el ID si vence la espera. `REQUEST_KEY_CONFLICT` indica una entrada diferente con la misma clave. Ante `WORKER_UNAVAILABLE` o `MAINTENANCE_BUSY_OR_UNCONFIRMED`, revisa el servicio y el monitor antes de reintentar. `INTERRUPTED` exige comprobar los efectos externos. La recuperación no vuelve a ejecutar el proceso interrumpido. Una limpieza sin confirmar conserva la reserva. Los Jobs de terminal comparten los límites, la exclusión por checkout y la protección del canal Android. Consulta el [plan visual de terminal](#plan-visual-de-terminal).
+
+### Plan visual de terminal
+
+Para probar un programa que implemente `serve_visual`, ejecuta `luchtar jobs submit --key CLAVE --visual-plan CARPETA -- PROGRAMA ARGUMENTOS`. Elige un productor de confianza. Se ejecuta con los permisos ordinarios del Job, sin acceso al canal Android ni a otros Jobs. El modo local usa la misma cola, validación de coordenadas y reloj que la ruta interactiva de ChatGPT. En terminal se ejecuta una secuencia acotada. Para reaccionar entre gestos usa `visual_exchange` desde ChatGPT.
+
+- Envía por stdin una lista JSON de hasta 32 pasos y 16 KiB. El plan sustituye a `--stdin`. La captura inicial es automática. Una lista vacía solo observa. Un paso vacío solicita otra muestra.
+- En `gesture`, indica `start` con coordenadas enteras `x` e `y` de 0 a 1000 desde la esquina superior izquierda. Agrega `end` para deslizar. El canal consume el ID del fotograma anterior una vez y exige una antigüedad inferior a cinco segundos.
+- En un productor con reloj, `playback.action` acepta `pause`, `resume`, `slow` o `step`. Solo `step` admite entre 1 y 60 ticks y puede combinarse con un gesto.
+- Usa el nombre de una carpeta nueva bajo el directorio de trabajo del Job. La salida estándar enumera los archivos `00.png`, `01.png` y siguientes, sus tamaños, SHA-256 y el reloj cuando exista. La salida del productor se descarta. Conserva las imágenes en privado y registra solo las que necesites.
+- Si un paso falla, las imágenes anteriores pueden seguir disponibles. Revisa el estado, la limpieza y los efectos antes de enviar otro plan. Reutilizar la clave y la misma entrada recupera el Job. Cambiar la entrada con esa clave produce `REQUEST_KEY_CONFLICT`.
+
+### Guías compartidas entre Browser Chat y los agentes de terminal
+
+[Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define la selección para todos los agentes. La [guía de uso](../README.md#guías-oficiales) reúne la oferta por proveedor, la instalación y un ejemplo reproducible. No hace falta actualizar los adaptadores al cambiar el catálogo.
 
 [El catálogo](../tools/official_skills.py) fija el origen, la revisión y la huella de cada conjunto de hasta 64 documentos Markdown. El [gestor](../tools/provider_skills.py) verifica los archivos antes de sustituir una guía. Solo instala requisitos que falten y que se hayan confirmado. Conserva las copias externas y los cambios locales.
 
 - `luchtar skills`, el campo `skills` de `luchtar integrations` y `data.skills` de `operational_diagnostics(section="integrations")` comparten el mismo inventario. Solo se devuelven nombres y estado. `partial` indica que se alcanzó el límite de 512 entradas examinadas. La consulta por nombre exacto sigue disponible. `unavailable` indica que el directorio o las preferencias no se pudieron verificar.
-- `skill_context(name="NOMBRE")` en ChatGPT y `luchtar skills NOMBRE` en terminal reciben solo el nombre de la guía principal. Si hay requisitos obligatorios, `dependencies` contiene cada guía una vez, en orden de lectura. Cada documento lleva `untrusted_content`. La lectura conjunta admite hasta 128 KiB de texto. El Bridge requiere acceso activo.
+- `skill_context(name="NOMBRE")` y `luchtar skills --automatic NOMBRE` aplican las reglas del catálogo. Para una guía solicitada por nombre usa `explicit=true` en MCP o `luchtar skills NOMBRE`. Las exclusiones en el `CODEX_HOME` efectivo siguen vigentes. Si hay requisitos obligatorios, `dependencies` contiene cada guía una vez, en orden de lectura. Cada documento lleva `untrusted_content`. La lectura conjunta admite hasta 128 KiB de texto. El Bridge requiere acceso activo.
 - Luchtar solo sigue relaciones revisadas en el [registro compartido](../tools/provider_setup.py). Los enlaces del texto y las recomendaciones opcionales no añaden lecturas. Si una dependencia falta, está desactivada o requiere invocación explícita, la guía principal queda fuera de la selección automática. La lectura por nombre falla sin entregar contenido parcial.
 - Se examina únicamente `~/.agents/skills/NOMBRE/SKILL.md` en Ubuntu. Se admiten archivos regulares del usuario de hasta 128 KiB, sin enlaces ni escritura de terceros. La cabecera en los primeros 8 KiB debe declarar `name` igual al directorio (hasta 64 letras minúsculas ASCII, dígitos y guiones entre palabras) y `description`. El inventario respeta las exclusiones de usuario por nombre o ruta de Codex y omite las guías que requieren invocación explícita. Los complementos y las guías de cada repositorio conservan su mecanismo nativo.
 
@@ -175,7 +266,9 @@ luchtar aws --profile default ec2 describe-instances --cli-input-json '{"MaxResu
 luchtar aws --profile qa ec2 describe-instances --cli-input-json '{"MaxResults":5}'
 ```
 
-`luchtar aws --profile NOMBRE --verify` comprueba solo la identidad. La forma `luchtar aws --profile NOMBRE SERVICIO OPERACIÓN` admite como única opción adicional `--cli-input-json` con un objeto literal. Usa operaciones de API nativas, argumentos sin secretos y protege la salida del recurso. El proceso recibe una copia temporal de la asignación SSO y su región, sin credenciales alternativas ni variables AWS heredadas. STS debe confirmar la cuenta y el rol de ese perfil en la misma invocación. Si falta, cambia durante la comprobación o falla la identidad, la operación se bloquea. El comando devuelve el código de la operación cuando llega a ejecutarla. La protección se limita a esta vía explícita. La terminal y los demás Jobs conservan su entorno.
+`luchtar aws --profile NOMBRE --verify` comprueba solo la identidad. Con `--verify --bucket NOMBRE` también ejecuta [HeadBucket](https://docs.aws.amazon.com/cli/latest/reference/s3api/head-bucket.html) para un bucket de uso general. Exige que el propietario coincida con la cuenta SSO verificada. Esta consulta no enumera objetos ni demuestra acceso de escritura. Un fallo puede indicar falta de permiso, cuenta incorrecta o un destino inexistente.
+
+La forma `luchtar aws --profile NOMBRE SERVICIO OPERACIÓN` admite como única opción adicional `--cli-input-json` con un objeto literal. Usa operaciones de API nativas, argumentos sin secretos y protege la salida del recurso. El proceso recibe una copia temporal de la asignación SSO y su región, sin credenciales alternativas ni variables AWS heredadas. STS debe confirmar la cuenta y el rol de ese perfil en la misma invocación. Si falta, cambia durante la comprobación o falla la identidad, la operación se bloquea. El comando devuelve el código de la operación cuando llega a ejecutarla. La protección se limita a esta vía explícita. La terminal y los demás Jobs conservan su entorno.
 
 Si la sesión venció, renuévala. Si falta una cuenta o un rol, comprueba la asignación en el portal. Si STS confirma la identidad pero el servicio deniega el acceso, revisa permisos, recurso y región. Consulta la [prueba aislada de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#aws-cli-v2-y-jobs).
 
@@ -314,7 +407,7 @@ Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observ
 
 ### Vinculación y CLI
 
-El [alta del proyecto](../README.md#proyectos-y-memoria) vincula los repositorios a un historial por operador. Codex CLI lo usa localmente. Al configurar Local Bridge, la copia del historial requiere confirmación y se emite una referencia privada para ChatGPT. Los informes de ejecución quedan en GitHub.
+El [alta del proyecto](../README.md#proyectos-y-memoria) vincula los repositorios a un historial por operador. Los agentes de terminal lo usan localmente. Al configurar Local Bridge, la copia del historial requiere confirmación y se emite una referencia privada para ChatGPT. Los informes de ejecución quedan en GitHub.
 
 La búsqueda local es acotada. Excluye la instalación central y admite el checkout de desarrollo de Luchtar. Las rutas privadas de la lista anterior sirven para localizar repositorios, incluso si quedaron fuera de la búsqueda. Luchtar conserva esa lista sin modificarla. Detectar un repositorio no activa la memoria ni concede acceso.
 

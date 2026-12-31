@@ -750,6 +750,57 @@ pathlib.Path("retried").touch()
                 if not blocked:
                     self.assertEqual(output, line)
 
+    def test_delegate_worker_keeps_only_verified_start_fields_and_filters_before_paging(self):
+        from project_os_bridge.admin import monitor_snapshot
+        web = self.checkout(self.cwd / "front", "Team/Web")
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Store", ["team/web"])
+        launcher = self.root / "luchtar"
+        launcher.write_text("""#!/usr/bin/python3 -I
+import json, sys
+agent = sys.argv[2]
+model = sys.argv[4]
+print(json.dumps(dict(agent=agent, requested_model=model, requested_effort="medium")))
+print(json.dumps(dict(observed_model=model, observed_effort="medium" if agent=="codex" else None,
+                      preflight_effort="medium" if agent=="agy" else None)))
+print("diagnostic", file=sys.stderr)
+print("result")
+""")
+        launcher.chmod(0o700)
+        def submit(agent, model, key, origin):
+            argv = ["luchtar", "delegate", agent, "--model", model, "--effort", "medium", "--base", "private-arg"]
+            return self.jobs.submit(self.actor, argv, str(web), key, "private-input", origin=origin)["job_id"]
+        self.assertEqual(self.jobs.list(self.actor, {"agent": "agy"}, None, 1)["jobs"], [])
+        ids = {}
+        for agent, model in (("codex", "gpt-test"), ("claude", "claude-test"), ("agy", "gemini-test")):
+            ids[agent] = submit(agent, model, agent, "chatgpt")
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            run_pending(self.jobs, enabled=lambda: True)
+        for agent, ident in ids.items():
+            status = self.jobs.evidence(self.actor, ident, None, 0, 100)
+            self.assertEqual((status["agent"], status["origin"], status["state"], status["cleanup"]),
+                             (agent, "chatgpt", "SUCCEEDED", "confirmed"))
+            self.assertEqual(status["observed_model"], status["requested_model"])
+            self.assertEqual(status["observed_effort"], "medium" if agent == "codex" else None)
+            self.assertEqual(status["preflight_effort"], "medium" if agent == "agy" else None)
+            self.assertNotIn("private-", json.dumps(status))
+            self.assertEqual(self.jobs.evidence(self.actor, ident, "stderr", 0, 4)["log"]["text"], "diag")
+            self.assertTrue(self.jobs.evidence(self.actor, ident, "stdout", 0, 5)["log"]["has_more"])
+        (web / "report").write_bytes(b"demo")
+        ref = Artifacts(self.jobs).register(self.actor, ids["agy"], "report", None)
+        self.assertEqual(self.jobs.evidence(self.actor, ids["agy"], None, 0, 10)["artifacts"][0]["sha256"],
+                         ref["sha256"])
+        for i in range(11):
+            submit("agy", "gemini-test", str(i), "chatgpt")
+        local = submit("agy", "private-input", "local", "local")
+        self.assertIsNone(self.status(local)["requested_model"])
+        self.assertEqual(self.jobs.list(self.actor, {"origin": "local"}, None, 1)["jobs"][0]["job_id"], local)
+        page = monitor_snapshot(self.root, self.actor, None, agent="agy", origin="chatgpt", project="Store", page=1)
+        self.assertEqual((page["total"], len(page["jobs"])), (12, 2))
+        self.assertTrue(all(row["project"] == "Store" for row in page["jobs"]))
+        shell = self.jobs.submit(self.actor, "echo luchtar delegate codex", str(web), "shell", origin="local")
+        self.assertIsNone(shell["agent"])
+
     def test_exit_signal_pagination_and_git_independent_command(self):
         ident = self.submit([sys.executable, "-c", "import sys; sys.stdout.write('x'*300000); sys.exit(7)"], "one")
         signalled = self.submit("kill -TERM $$", "two")
@@ -861,6 +912,8 @@ pathlib.Path("retried").touch()
         result = blobs.register(self.actor, ident, "artifact", None)
         self.assertEqual(result["artifact_id"], blobs.register(self.actor, ident, "artifact", None)["artifact_id"])
         alias = blobs.register(self.actor, ident, "artifact", "other label")
+        with self.assertRaisesRegex(ValueError, "JOB_NOT_FOUND"):
+            self.jobs.list_artifacts("user_other", ident)
         with self.assertRaisesRegex(ValueError, "ARTIFACT_NOT_FOUND"):
             blobs.get("user_other", result["artifact_id"])
         source.write_bytes(b"other")

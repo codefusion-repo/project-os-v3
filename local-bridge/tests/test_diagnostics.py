@@ -333,6 +333,8 @@ class DiagnosticsTests(unittest.TestCase):
             policy.write_text("policy:\n  allow_implicit_invocation: false\n")
             with self.assertRaises(ValueError):
                 self.diagnostics.skill_context("deploy-to-vercel")
+            self.assertEqual(self.diagnostics.skill_context("deploy-to-vercel", explicit=True)["name"],
+                             "deploy-to-vercel")
             self.assertNotIn(str(home), json.dumps(data))
             interpreter.unlink()
             interpreter.symlink_to("/usr/bin/true")

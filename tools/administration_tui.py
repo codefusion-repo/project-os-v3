@@ -487,6 +487,7 @@ class Administration:
         self.load_tool = selector.load_tool
         self.local = selector.project_local
         self.memory_command = selector.memory_command
+        self.admin_command = getattr(selector, "admin_command", None)
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
         self.installation_pending = selector.load_tool(
@@ -581,7 +582,9 @@ class Administration:
         resume = os.environ.pop("LUCHTAR_RETURN", "")
         if resume in {"Git y GitHub", "ADB", "AWS CLI v2"}:
             self.native(resume)
-        actions = {"codex": self.open_codex, "projects": self.projects, "integrations": self.integrations,
+        actions = {"codex": lambda: self.open_agent("Codex"), "claude": lambda: self.open_agent("Claude Code"),
+                   "agy": lambda: self.open_agent("Antigravity CLI"),
+                   "projects": self.projects, "integrations": self.integrations,
                    "diagnostics": self.diagnostics, "jobs": self.monitor, "qa": self.android_qa, "update": self.update}
         focus = None
         while True:
@@ -594,6 +597,8 @@ class Administration:
                     self.ui.show("Actualización", ["Consulta el estado local antes de reintentar."])
             choice = self.ui.menu("Menú principal", [
                 ("codex", "Abrir Codex — Trabajar en un proyecto de Ubuntu"),
+                ("claude", "Abrir Claude Code — Trabajar en un proyecto de Ubuntu"),
+                ("agy", "Abrir Antigravity CLI — Trabajar en un proyecto de Ubuntu"),
                 ("projects", "Proyectos — Gestionar la memoria de los agentes"),
                 ("integrations", "Integraciones — Instalar y conectar proveedores"),
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
@@ -611,15 +616,20 @@ class Administration:
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show("Operación pendiente", ["Consulta el estado local antes de reintentar."])
 
-    def codex_folder(self):
+    def agent_folder(self, name):
         repos, _ = self.project_candidates()
-        options = [(name, f"{name} · {path}") for name, path in repos.items()]
-        choice = self.ui.menu("Abrir Codex", options + [
+        options = [(repo, f"{repo} · {path}") for repo, path in repos.items()]
+        info = [f"Elige una carpeta de confianza. {name} podrá editar el proyecto y conectarse a internet."]
+        if name == "Codex":
+            info.append("También podrá actualizar la configuración local de Google Cloud, Firebase, Netlify y Sentry.")
+        else:
+            info.append("Al elegir el proyecto, permites a esta CLI consultar su memoria con tus aprobaciones.")
+            if name == "Antigravity CLI":
+                info.append("Al abrir, Antigravity recibe la instrucción inicial de Terminal Agent y puede consumir cuota.")
+        info.append("Los datos que compartas pueden salir del equipo. Al salir volverás al menú.")
+        choice = self.ui.menu("Abrir " + name, options + [
             ("start", "Abrir ~/MiProyecto — Crear la carpeta si falta"),
-            ("manual", "Elegir otra carpeta de Ubuntu"), ("back", "Volver")],
-            descriptions=["Elige una carpeta de confianza. Codex podrá editar el proyecto y conectarse a internet.",
-                          "También podrá actualizar la configuración local de Google Cloud, Firebase, Netlify y Sentry.",
-                          "Si necesitas iniciar sesión, sigue los pasos de Codex. Al salir volverás al menú."])
+            ("manual", "Elegir otra carpeta de Ubuntu"), ("back", "Volver")], descriptions=info)
         if choice in (None, "back"):
             return None
         if choice == "manual":
@@ -637,37 +647,36 @@ class Administration:
                 raise ValueError()
             return folder
         except (OSError, ValueError):
-            self.ui.show("Abrir Codex", ["Elige una carpeta de trabajo disponible fuera de la instalación."])
+            self.ui.show("Abrir " + name, ["Elige una carpeta de trabajo disponible fuera de la instalación."])
             return None
 
-    def open_codex(self):
-        folder = self.codex_folder()
+    @cached_property
+    def agents(self):
+        return self.load_tool("terminal_agents")
+
+    def open_agent(self, name):
+        folder = self.agent_folder(name)
         if folder is None:
             return
+        tools = self.providers
+        provider = tools.NATIVE[name]
         try:
             revision = self.local.managed_revision(self.root, clean=True)
-            adapter = revision and self.local.git_document(
-                self.root, revision, "adapters/terminal-agent.md", isolated=True)
-            if not adapter or not adapter.strip():
-                raise ValueError()
+            command = self.agents.interactive(name, tools, self.local, self.root, revision)
         except (OSError, ValueError):
-            self.ui.show("Abrir Codex", ["No se pudo verificar Terminal Agent. Revisa la instalación de Luchtar."])
+            self.ui.show("Abrir " + name, ["No se pudo verificar Terminal Agent. Revisa la instalación de Luchtar."])
             return
-        tools = self.providers
-        if not shutil.which("codex") and not tools.prepare_native_tool(
-                "Codex", tools.NATIVE["Codex"], self.ui, run=tools.probe, launch=tools.execute, which=shutil.which):
+        if not shutil.which(provider["tool"]) and not tools.prepare_native_tool(
+                name, provider, self.ui, run=tools.probe, launch=tools.execute, which=shutil.which):
+            return
+        if name in tools.TERMINAL_AGENTS and not tools.agent_session(provider, lambda args: tools.probe(args, cwd="/")):
+            self.ui.show(name, [f"Sesión sin confirmar. Ve a Integraciones → {name} → Iniciar sesión."])
             return
         self.ui.clear()
-        # Keep delegated defaults in CODEX_HOME. Only this interactive process requests user approval.
-        command = ["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
-                   "-c", 'approvals_reviewer="user"',
-                   "-c", "sandbox_workspace_write.network_access=true",
-                   "-c", "developer_instructions=" + json.dumps(adapter, ensure_ascii=False)]
-        roots = tools.codex_provider_roots()
-        if roots:
-            command.extend(["-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots, ensure_ascii=False)])
-        env = tools.native_environment(command)
-        env.pop("LUCHTAR_CONSOLE", None)
+        env = tools.terminal_environment()
+        env["LUCHTAR_TERMINAL_AGENT"] = provider["tool"]
+        for key in ("LUCHTAR_CONSOLE", "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING"):
+            env.pop(key, None)
         try:
             code = tools.execute(command, cwd=folder, env=env)
         except KeyboardInterrupt:
@@ -675,7 +684,75 @@ class Administration:
         except OSError:
             code = 1
         if code:
-            self.ui.show("Abrir Codex", ["Codex terminó con un error. Revisa Integraciones → Codex → Verificar."])
+            self.ui.show("Abrir " + name, [f"{name} terminó con un error. Revisa Integraciones → {name} → Verificar."])
+
+    def agent_settings(self, name):
+        tools = self.providers
+        provider = tools.NATIVE[name]
+        tool = provider["tool"]
+        while True:
+            version = tools.binary_version(tool, tool) if shutil.which(tool) else None
+            try:
+                permissions = self.agents.grants(tools, tool)
+            except (OSError, ValueError, KeyError, TypeError):
+                self.ui.show(name, ["Permisos de delegación ilegibles. Revisa ~/.config/project-os/delegations."])
+                return
+            info = [state_row("Versión", version or "Sin confirmar"),
+                    state_row("Delegaciones de ChatGPT", str(len(permissions)) + " permisos por proyecto"),
+                    "Verifica la sesión y consulta la cuota. La apertura interactiva no crea un Job.",
+                    *tools.PROVIDER_GUIDANCE[name]]
+            options = [("install", "Instalar — Usar el instalador oficial")]
+            if version:
+                options = [("login", "Iniciar sesión — Reutilizar el acceso disponible"),
+                           ("verify", "Verificar — Comprobar la sesión nativa"),
+                           ("logout", "Cerrar sesión — Desconectar esta CLI"),
+                           ("update", "Actualizar — Usar el actualizador oficial")]
+            if permissions or version:
+                options.append(("delegate", "Delegaciones de ChatGPT — Autorizar o retirar por proyecto"))
+            choice = self.provider_menu(name, options, info)
+            if choice in (None, "back"):
+                return
+            try:
+                if choice == "install":
+                    tools.prepare_native_tool(name, provider, self.ui, run=tools.probe,
+                                              launch=tools.execute, which=shutil.which)
+                elif choice == "verify":
+                    tools.native_verify(name, provider, self.ui, root="/")
+                elif choice == "delegate":
+                    self.agents.change_permission(tools, name, self.ui, permissions, self.query("memory", "projects"))
+                else:
+                    self.change_agent_session(name, choice)
+            except (KeyboardInterrupt, EOFError, OSError, ValueError, subprocess.SubprocessError):
+                self.ui.show(name, ["Operación sin confirmar. Verifica el estado antes de reintentar."])
+
+    def change_agent_session(self, name, action):
+        tools = self.providers
+        provider = tools.NATIVE[name]
+        tool = provider["tool"]
+        if action == "login" and tools.agent_session(provider, lambda args: tools.probe(args, cwd="/")):
+            self.ui.show(name, ["La sesión ya está disponible. Se conserva el acceso actual."])
+            return
+        labels = {"logout": "Cerrar sesión", "login": "Iniciar sesión", "update": "Actualizar"}
+        if not self.ui.confirm(labels[action] + " · " + name, [
+                "La acción afecta a la CLI de este usuario de Ubuntu y desactiva sus nuevas delegaciones.",
+                "Completa el flujo oficial en la terminal. No compartas códigos ni enlaces de acceso."]):
+            return
+        status = self.status()
+        if (status.get("unavailable") or status.get("mutation_reason") or status.get("jobs_unverified")
+                or status.get("active_jobs") or status.get("unconfirmed_process_trees")
+                or (os.path.lexists(self.instance) and status.get("prepared") is not False
+                    and (status.get("active_jobs") != 0 or status.get("unconfirmed_process_trees") != 0))):
+            self.ui.show(name, ["Hay Jobs activos o sin verificar. Revisa Job Monitor antes de cambiar la sesión."])
+            return
+        self.agents.save_grants(tools, tool, None, {})
+        argv = [tool, "update"] if action == "update" else list(provider[action])
+        self.ui.clear()
+        if tools.execute(argv, cwd=Path.home()):
+            self.ui.show(name, ["No se confirmó el cambio. Revisa la versión y la sesión antes de reintentar."])
+        elif action == "login":
+            tools.native_verify(name, provider, self.ui, root="/")
+        elif action == "logout":
+            self.ui.show(name, ["La CLI completó el cierre. Comprueba el estado con Verificar."])
 
     @cached_property
     def provider_skills(self):
@@ -709,6 +786,8 @@ class Administration:
     def integrations(self):
         details = {"Git y GitHub": "Identidad Git y sesión GitHub CLI",
                    "Codex": "Agente CLI opcional",
+                   "Claude Code": "Agente de Anthropic",
+                   "Antigravity CLI": "Agente de Google",
                    "Local Bridge": "Servicio local, HTTPS y acceso Browser",
                    "Infisical": "Cuentas de navegador y Universal Auth",
                    "Resend": "Envío mediante la cuenta autorizada",
@@ -1316,6 +1395,8 @@ class Administration:
                                    "Lectura sin confirmar. Revisa permisos, destino y secretos disponibles."])
 
     def native(self, name):
+        if name in self.providers.TERMINAL_AGENTS:
+            return self.agent_settings(name)
         if name == "ADB":
             return self.adb()
         if name == "Sentry":
@@ -1434,12 +1515,28 @@ class Administration:
             if netlify and os.path.lexists(self.providers.netlify_reference_path()):
                 options.insert(-1, ("pat", "Servicio · PAT en Infisical"))
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
+            if name == "Codex":
+                info.append("Sesión y permiso por proyecto independientes. Cuota sin confirmar. Abrir no crea un Job.")
+                options.append(("delegate", "Delegaciones de ChatGPT — Autorizar o retirar por proyecto"))
             if github:
                 options.append(("git-versions", "Consultar versiones — git · Instalar o actualizar"))
             info.extend(self.providers.PROVIDER_GUIDANCE[name])
             choice = self.provider_menu(name, options, info)
             if choice in (None, "back"):
                 return
+            if name == "Codex" and choice != "verify":
+                try:
+                    permissions = self.agents.grants(self.providers, "codex")
+                    if choice == "delegate":
+                        self.agents.change_permission(self.providers, name, self.ui, permissions,
+                                                      self.query("memory", "projects"))
+                        continue
+                    if permissions:
+                        self.ui.show(name, ["Retira las delegaciones de Codex antes de cambiar la sesión o la versión."])
+                        continue
+                except (OSError, ValueError, TypeError, KeyError, EOFError, KeyboardInterrupt):
+                    self.ui.show(name, ["Permisos de Codex sin confirmar. Revisa la configuración de delegaciones."])
+                    continue
             last_verification = None
             if choice in ("versions", "git-versions"):
                 if choice == "git-versions":
@@ -2105,13 +2202,27 @@ class Administration:
     def evidence(result):
         return json.dumps(result, indent=2, ensure_ascii=True).splitlines() if result else ["Evidencia no disponible."]
 
+    @staticmethod
+    def job_context(job):
+        origin = {"chatgpt": "ChatGPT", "local": "Local"}.get(job.get("origin"))
+        if not job.get("agent"):
+            return origin or ""
+        if job.get("agent_source") == "declared":
+            return f'{origin} · {job["agent"]} (declarado)'
+        requested = " / ".join(job.get("requested_" + k) or "?" for k in ("model", "effort"))
+        observed = " / ".join(job.get("observed_" + k) or "sin confirmar" for k in ("model", "effort"))
+        prior = job.get("preflight_effort")
+        return (f'{origin or "Origen sin confirmar"} · {job["agent"]} · Pedido {requested} · Observado {observed}'
+                + (f" · Esfuerzo previo {prior}" if prior else ""))
+
     def monitor(self):
-        python = self.python()
-        if not python or not os.path.lexists(self.instance):
+        local = not os.path.lexists(self.instance)
+        python = None if local else self.python()
+        if not (self.admin_command if local else python):
             self.ui.show("Job Monitor", ["× Bridge no disponible. Verifica la instalación y su receipt."])
             return
 
-        filters = dict(state=None, type=None, project=None)
+        filters = dict(state=None, type=None, project=None, agent=None, origin=None)
         activity = False
         page_index = 0
         focus = None
@@ -2119,13 +2230,23 @@ class Administration:
         projects = {}
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
 
-        def query(*args):
-            return self.providers.bridge_query(python, self.instance, *args)
+        def query(*args, page=None):
+            if not local:
+                return self.providers.bridge_query(python, self.instance, *args)
+            try:
+                command = self.admin_command(*args, expected_local=True)
+                code, data = self.providers.probe(command, input_text=json.dumps(page) if page else None)
+                return None if code else json.loads(data)
+            except (OSError, ValueError):
+                return None
 
         def refresh(focused):
             request = dict(page=page_index, focus=focused[1] if isinstance(focused, tuple) else None,
                            activity=activity, kind=filters["type"], status=filters["state"],
                            project=filters["project"])
+            request.update({k: filters[k] for k in ("agent", "origin") if filters[k]})
+            if local:
+                return query("jobs", "--snapshot", "--page", page=request)
             # As for maintenance, use the installed admin code even after a wheel rollback.
             rc, result = self.providers.bridge_local(self.root, self.instance, "jobs", "--snapshot", "--page",
                                                       python=python, page=request)
@@ -2136,6 +2257,7 @@ class Administration:
         def render():
             nav = [("refresh", "Actualizar"), ("state", "Filtrar por estado"),
                    ("type", "Filtrar por tipo"), ("project", "Filtrar por proyecto"),
+                   ("agent", "Filtrar por agente"), ("origin", "Filtrar por origen"),
                    ("activity", "Ver historial" if activity else "Ver actividad"),
                    ("back", "Volver")]
             if snapshot is None:
@@ -2160,6 +2282,10 @@ class Administration:
                 totals("maintenance", "Mantenimiento global", maintenance_counts),
                 f'{filters["state"] or "Todos"} · {types.get(filters["type"], "Todos")} · {project_name}',
             ]
+            if filters["agent"] or filters["origin"]:
+                summary.append(f'Agente {filters["agent"] or "Todos"} · Origen {filters["origin"] or "Todos"}')
+            if local:
+                summary.append("Historial local · Las sesiones interactivas no crean Jobs.")
             visible = snapshot["jobs"]
             summary.insert(1, f'{"Actividad" if activity else "Historial"} · {snapshot["total"]} resultados filtrados'
                            f' · Página {page_index + 1} · {len(visible)} visibles')
@@ -2172,6 +2298,8 @@ class Administration:
             rows = []
             for job in visible:
                 label = job["label"] or "Ejecución"
+                if details := self.job_context(job):
+                    label = details + " · " + label
                 context = job["cwd"] or "Global"
                 if job.get("project"):
                     context = f'{job["project"]} · {context}'
@@ -2226,10 +2354,15 @@ class Administration:
                     options = [(value, value) for value in choices]
                 elif choice == "type":
                     options = list(types.items())
+                elif choice == "agent":
+                    options = [("codex", "Codex"), ("claude", "Claude Code"), ("agy", "Antigravity CLI")]
+                elif choice == "origin":
+                    options = [("local", "Local"), ("chatgpt", "ChatGPT")]
                 else:
                     options = [("", "Sin proyecto")]
                     options += [(name, self.project_label(name, count)) for name, count in projects.items()]
-                selected = self.ui.menu("Filtrar por " + {"state": "estado", "type": "tipo", "project": "proyecto"}[choice],
+                selected = self.ui.menu("Filtrar por " + {"state": "estado", "type": "tipo", "project": "proyecto",
+                                                            "agent": "agente", "origin": "origen"}[choice],
                                         [((), "Todos"), *options], focus=filters[choice] if filters[choice] is not None else ())
                 if selected is not None:
                     snapshot = None
@@ -2424,6 +2557,8 @@ class Administration:
             if choice == "details":
                 result = query("jobs", "--job", ident)
                 summary = self.qa_lines(result) if result and result.get("recording") else []
+                if result and (details := self.job_context(result)):
+                    summary.insert(0, details)
                 self.ui.show("Resultado", summary + self.evidence(result))
                 continue
             offset = 0
@@ -2635,7 +2770,7 @@ class Administration:
                        for i, item in enumerate(projects)]
             description = ["Todos los repositorios de un proyecto comparten una memoria."]
             if local:
-                description.append("Memoria local de Codex. Al conectar Local Bridge podrás compartir el historial con ChatGPT.")
+                description.append("Memoria local de los agentes de terminal. Al conectar Local Bridge podrás compartir el historial con ChatGPT.")
             choice = self.ui.menu(title, [("new", "Crear proyecto"), *options, ("back", "Volver")],
                                   descriptions=description)
             if choice in (None, "back"):
@@ -2677,7 +2812,7 @@ class Administration:
             rc = self.providers.execute(command)
             message = "Proyecto desactivado. Se conserva el historial."
             if verb == "bind":
-                message = ("Memoria activa. Abre Codex en uno de los repositorios seleccionados." if local else
+                message = ("Memoria activa. Abre Codex, Claude Code o Antigravity en un repositorio seleccionado." if local else
                            "Para usar ChatGPT, copia el JSON en las instrucciones privadas del proyecto.")
             self.ui.command_result(title, [message if not rc else "Cambio sin confirmar. Revisa el mensaje anterior."])
 

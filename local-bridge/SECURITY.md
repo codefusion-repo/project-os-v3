@@ -78,6 +78,8 @@ Las integraciones de Google e Infisical asocian cada token al origen HTTPS previ
 
 ### Salida de Jobs
 
+El monitor conserva el origen y una selección acotada de datos de la delegación en `job_context`. Solo reconoce el comando directo por argumentos. Al finalizar compara hasta 1024 bytes del inicio de stdout ya filtrado con los parámetros admitidos. Descarta el prefijo y omite las observaciones si el stream está retenido o incompleto. No interpreta el texto final del modelo. Los indicadores son informativos. Nunca autorizan una operación ni identifican una cuenta. La salida normal del Job mantiene su propia política de conservación.
+
 El worker examina stdout y stderr por separado antes de escribirlos. Mantiene en memoria hasta 128 bytes al final de una línea incompleta para reconocer valores divididos entre lecturas. Ante un indicio de credencial, oculta el stream afectado y solicita la terminación del árbol de ese Job. Los demás Jobs siguen su curso. Un proceso puede haber realizado acciones antes de que se detecte el problema. El control de reintentos del cliente sigue siendo necesario.
 
 Al consultar evidencia se examina el registro acotado antes de paginar o codificar. Esto protege también lecturas de Jobs antiguos sin cambiar los archivos originales. El detector reconoce formatos concretos de tokens, cabeceras y campos de autenticación. Puede detener un ejemplo que contenga valores ficticios de aspecto real. No cubre todos los formatos, transformaciones ni valores opacos, ni inspecciona artefactos. Los scripts propios conservan la autoridad del usuario y deben evitar exponer credenciales en argumentos, excepciones o solicitudes.

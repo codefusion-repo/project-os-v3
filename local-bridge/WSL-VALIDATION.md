@@ -52,6 +52,60 @@ Guarda el trabajo de todas las cargas WSL antes de cerrar la VM por un cambio gl
 
 5. En una instancia de prueba realiza el [traspaso de memoria](../docs/PRODUCT.md#memoria-compartida) con dos proyectos y datos sintéticos. Usa un único túnel y el mismo operador. Agrupa frontend y backend, y deja un tercer repositorio en otro proyecto. Comprueba que **Guardar proyecto** aplica la selección sin pedir otra vez el nombre y que **Volver** cancela antes de guardar. Comprueba que el bloque de alta solo contiene `project_ref` y que el primer chat sin referencia no puede acceder. Escribe en frontend y lee desde backend y otro chat. Comprueba versiones, reintentos, sugerencias, búsqueda y relaciones. Intenta cambiar de destino, usar otro operador y abrir el checkout ajeno desde un Job. Revoca el proyecto entre admisión y ejecución y verifica que el segundo proyecto sigue disponible. Repite el alta con datos de la 2.8 y confirma que se conservan originales y relaciones sin duplicar notas.
 
+### Aceptación de paridad
+
+Para cada fila de la [matriz](../docs/PRODUCT.md#matriz-de-paridad-funcional), conserva el SHA, la versión del agente, la vía de entrada, la cuenta de prueba sin identificadores, el resultado esperado, la evidencia observada y los límites. Una autorización para un agente no se hereda al cambiar de CLI.
+
+1. Usa un proyecto sintético con dos repositorios y otro sin relación. En cada terminal abre una carpeta desde la TUI, valida el SHA, recupera una decisión y registra otra. Verifica la vuelta desde ChatGPT. Al cambiar los miembros comprueba que las autorizaciones anteriores dejan de servir. Repite con una guía que tenga requisitos obligatorios.
+2. Sin instancia, sigue [el ejemplo de Jobs](../README.md#usar-jobs-desde-la-terminal). Repite la entrada exacta y exige el mismo ID. Cambia el comando conservando la clave y comprueba el rechazo. Prueba salida de error, cancelación y dos rutas solapadas. Verifica ausencia de duplicación y limpieza antes de dar de alta la instancia de ensayo.
+3. Con el servicio activo y sin conversación abierta envía una tarea de terminal. Recupera el ID desde el monitor y después desde ChatGPT con el mismo operador. Detén solo el servicio de ensayo y confirma que la CLI no crea una cola alternativa. Reanuda y reconcilia sin repetir efectos.
+4. Para cada agente pide `--edit`, `--record` y `--check` sin permiso. Verifica el rechazo antes de la inferencia. Autoriza solo la combinación de ensayo. Repite tras revocarla, con otro proyecto, con un HEAD distinto y con una sesión ausente. Usa dobles para errores de cuota y cambios de modelo o esfuerzo. Comprueba que las trazas nativas y la nota del operador no aparecen en el resultado.
+5. En un repositorio sintético, guarda A en una decisión y B en un archivo. En la apertura interactiva pide la suma y comprueba la vuelta al menú. Para la delegación crea `calculate.py` con `total()` inicialmente incorrecto y una prueba Python. Pide modificar solo esa función mediante `--edit --check git-diff --check python-tests --record`. Comprueba por separado el valor exacto, la base, los archivos modificados y la entrada visible en la siguiente versión de memoria. Una prueba fallida debe impedir el registro. Revoca el permiso temporal.
+6. Para comprobar recuperación, inicia un worker de ensayo con dos tareas en una carpeta y una tercera en otra. Verifica paralelismo y espera por ruta. Interrumpe solo ese worker, reinicia la misma cola y reconcilia el ID interrumpido. Comprueba que el efecto no se repitió, la limpieza está confirmada y el siguiente Job conserva su evidencia.
+
+7. Para #332 coloca A en la memoria y B en una guía sintética. Prepara otra guía excluida en un `CODEX_HOME` de prueba fuera de repositorios. Usa una carpeta privada temporal del usuario para las preferencias. En el sandbox de Codex, `/tmp` puede presentar una entrada `.git`. Conserva la comprobación de directorio seguro. Exige el SHA instalado, lectura de la decisión, catálogo sin la exclusión, guía, inventario local y suma exacta. Valida las lecturas por separado antes de registrar una nota. Hasta #327 se comparte el documento instalado verificado.
+8. Para #333 valida con dobles las plantillas de las quince integraciones y las rutas de los SDK. Comprueba denegación, sesión caducada y destino distinto. Para GitHub usa un issue autorizado, rama de trabajo y un PR borrador. Contrasta la base, ejecuta pruebas, crea el commit, envía la rama y recupera el mismo PR por SHA. Revisa el diff y las comprobaciones sin integrar ni publicar una versión.
+9. Para #334 usa `jobs list --agent agy --origin chatgpt` y compara el ID y los datos observados con el monitor. Repite sin instancia con origen local, más de una página, artefactos y dos tareas independientes. Recupera stdout, stderr, eventos y limpieza. Distingue el esfuerzo previo del observado y deja desconocida la cuenta.
+10. Para #335, usa la misma tarea de Node en las cuatro superficies. Guarda A en la memoria de ensayo y B en una guía. Pide cambiar solo el entero de `answer.cjs` y generar una página con `<output>` y la suma. En las delegaciones solicita `--edit --check git-diff --check npm-test --check npm-build --record`. Verifica el contenido exacto de la página desde el operador, el diff, la versión siguiente de memoria y la retirada de los permisos. Repite la petición con la misma clave y exige un solo Job y una sola nota.
+11. Con proyectos de ensayo y dependencias fijadas, exporta Expo para Android, prueba Flutter con Flame y compila la web. Verifica el Player de Unity con su recibo. Compila APK y AAB de depuración con Gradle, comprueba la firma del APK y el manifiesto de ambos paquetes. Registra un archivo dos veces con la misma etiqueta. Compara `jobs list-artifacts ID` con la evidencia del Job y verifica que un segundo operador no puede enumerarlo. Retoma la descarga por ID y cursor tras una interrupción. Compara los bytes, el tamaño y SHA-256 con el original.
+12. Sigue la [QA asistida](../README.md#qa-android-asistido) con autorización por destino. Comprueba exclusión del canal, foco, consentimiento, limpieza, duración, eventos dentro y fuera del vídeo y subtítulos. Distingue el teléfono del emulador y el control de un productor cooperativo de la observación de una app instalada. Mantén las grabaciones en privado.
+13. Reutiliza recibos y validaciones de entregas si el contrato no cambió. Comprueba por separado el destino, la identidad del objeto, la huella o versión y el efecto externo. Ante un resultado incierto, consulta primero el estado remoto y conserva la clave original. Simula pérdida de respuesta de Play, Drive y Resend sin volver a publicar ni enviar. Registra qué parte cubre la prueba histórica y qué parte se ejecutó en el SHA actual.
+14. Para #336 usa una distribución de ensayo de la revisión integrada. Recorre instalación limpia, actualización, reparación y retorno al respaldo. Desde PowerShell y la TUI abre cada CLI en un proyecto registrado, una carpeta y un proyecto nuevo. Contrasta sesión, versión, cancelación y vuelta al menú. Simula pérdida de sesión, cuota agotada, desconexión, timeout y revocación durante la inferencia o la última comprobación. Antes de reanudar coteja por ID la cola y los efectos ya persistidos. Registra cada caso pendiente, incluido Claude Code cuando se usó un doble.
+
+#### Ensayo de SDK y control visual por CLI
+
+En cada proyecto sintético prepara un componente React Native, un juego Flame, una actividad Java y un componente C# en una escena de Unity. Pide cambiar el sufijo de una marca de cada fuente por la suma de A y B y sustituir los ticks del primer paso de un plan. Usa memoria y guía de ensayo y exige `--edit --check git-diff --check flutter-test --record`. Verifica que solo cambiaron los cinco archivos previstos antes de compilar. Comprueba la marca en el bundle Android sin bytecode, el JavaScript web, los DEX del APK y el AAB y el ensamblado del Player. No atribuyas al modelo las operaciones del controlador de prueba.
+
+Para reproducir el plan usa el entorno Python con el Bridge y la revisión de prueba disponibles. Desde el checkout, reserva una carpeta privada nueva fuera de Git como directorio de trabajo. Sustituye `DIRECTORIO` por su ruta absoluta. La prueba solo usa el productor sintético.
+
+```sh
+printf '%s\n' '[{"playback":{"action":"step","ticks":3}},{"gesture":{"start":{"x":100,"y":500},"end":{"x":900,"y":500}},"playback":{"action":"step","ticks":1}}]' |
+  luchtar jobs submit --key visual-1 --cwd DIRECTORIO --visual-plan frames -- \
+  "$(command -v python3)" -B "$PWD/local-bridge/tests/visual_target.py" --game
+```
+
+Sin instancia, ejecuta `luchtar jobs run`. Consulta `luchtar jobs evidence ID --stream stdout` y exige relojes 0, 3 y 4, salida correcta y limpieza confirmada. Registra `frames/02.png` dos veces y recupera el mismo artefacto por páginas. Prueba un plan inválido, un directorio ocupado y un productor que sale sin enviar imagen. Conserva por separado la evidencia del teléfono y del emulador.
+
+Pruebas automatizadas en el entorno de la UI · `python -B -m unittest discover -s tests -p 'test_local_jobs.py'`, `test_terminal_agents.py` y `test_structure.py`. En el entorno del Bridge comprueba `local-bridge/tests/test_terminal_jobs.py` y `local-bridge/tests/test_authenticated.py`. Registra por separado cada comprobación física pendiente.
+
+### Delegación de lectura desde ChatGPT
+
+Esta prueba manual para desarrolladores usa una CLI real por Job y puede consumir cuota. Autoriza cada agente por separado. Usa una cuenta de pruebas en el WSL del Bridge, sin personalizaciones que inyecten información privada. El directorio temporal separa la muestra del checkout, pero el proceso conserva la identidad del usuario de Linux. La prueba no instala herramientas, no inicia sesión y no habilita permisos permanentes.
+
+1. Comprueba la revisión y la memoria desde Browser Chat y la terminal en el checkout de Luchtar. Verifica versión, acceso y cuota en el entorno del Job. Para [Claude Code](https://code.claude.com/docs/en/cli-reference) usa `claude auth status`. Para [Antigravity CLI](https://antigravity.google/docs/cli/headless/) usa `agy login --status`, `agy models` y `agy usage --json`. No compartas las respuestas de autenticación. El caso de Antigravity se limita a una variante de Gemini con cuota visible.
+2. Con `submit_terminal_job` usa la raíz del checkout, una clave única y los argumentos del ejemplo aplicable. Sustituye el modelo y el esfuerzo por una combinación admitida de tu cuenta. Elige el identificador completo. No cambies de proveedor ante un error.
+
+   ```text
+   python3 -IB tests/smoke_delegation.py agy --model gemini-helium-medium --effort medium
+   python3 -IB tests/smoke_delegation.py claude --model claude-sonnet-5 --effort medium
+   ```
+
+3. Contrasta estado, evidencia y limpieza por el mismo ID en ChatGPT y Job Monitor. Si el plazo de espera se agota, recupera el Job original. Tras una interrupción, reconcilia antes de repetir. Una denegación, una cuota desconocida en Antigravity, un cambio de modelo o un resultado incompleto impiden acreditar la lectura.
+
+El agente recibe una suma de dos números aleatorios en un archivo temporal del Job. Debe leerlo y contestar sin modificarlo. La prueba exige el evento de lectura, la respuesta exacta, el modelo y modo esperados y la integridad final de la muestra. Se descartan los eventos y mensajes sin publicar sus contenidos. La consulta previa de esfuerzo de Antigravity y el identificador de variante no constituyen una medición independiente durante la inferencia. La prueba tampoco acredita acceso del agente al checkout real, metodología, memoria, TUI ni escritura autónoma.
+
+La suite automática usa eventos simulados. Ejecuta `python3 -m unittest discover -s tests -p test_smoke_delegation.py` sin sesiones ni gasto.
+
 ### Ventana Android instalada
 
 1. Usa el [procedimiento del auxiliar](../README.md#preparar-un-dispositivo) en un dispositivo de pruebas autorizado. Verifica el permiso, la versión, el origen, la actividad exacta y el número de APK. Conserva esos datos para compararlos al terminar.

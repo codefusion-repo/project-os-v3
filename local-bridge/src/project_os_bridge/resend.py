@@ -40,7 +40,7 @@ def config(path):
     return data
 
 
-def request(key, method, endpoint, *, payload=None, idempotency=None):
+def request(key, method, endpoint, *, payload=None, idempotency=None, expected_domain=None):
     conn = http.client.HTTPSConnection("api.resend.com", timeout=12)
     try:
         headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json",
@@ -54,6 +54,12 @@ def request(key, method, endpoint, *, payload=None, idempotency=None):
         if method == "POST" and result["accepted"] and len(raw) <= 16_384:
             received = json.loads(raw)
             result["message_id"] = received.get("id") if isinstance(received, dict) else None
+        elif expected_domain and method == "GET" and result["accepted"]:
+            domain = json.loads(raw) if len(raw) <= 16_384 else {}
+            result["domain_verified"] = (isinstance(domain, dict)
+                                         and domain.get("id") == endpoint.rsplit("/", 1)[-1]
+                                         and domain.get("name") == expected_domain
+                                         and domain.get("status") == "verified")
         elif not result["accepted"] and len(raw) <= 16_384:
             try:
                 received = json.loads(raw)
@@ -61,7 +67,7 @@ def request(key, method, endpoint, *, payload=None, idempotency=None):
                 received = None
             if isinstance(received, dict):
                 name = received.get("name")
-                if method == "GET" and endpoint == "/domains":
+                if method == "GET" and (endpoint == "/domains" or expected_domain):
                     if name in ("restricted_api_key", "invalid_api_key", "missing_api_key"):
                         result["error"] = name
                 elif (method == "POST" and endpoint == "/emails" and response.status == 403
@@ -86,6 +92,17 @@ def verify(key):
     else:
         state = "unconfirmed"
     return {**result, "configured": True, "verification": state, "send_verified": False}
+
+
+def verify_domain(session, domain_id):
+    """A read-only check of the configured sender's exact domain. Never test by sending."""
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", domain_id):
+        raise ValueError("INVALID_DOMAIN_ID")
+    domain = session["sender"].rsplit("@", 1)[1].lower()
+    result = request(session["api_key"], "GET", "/domains/" + domain_id, expected_domain=domain)
+    matched = result.get("domain_verified") is True
+    return {**result, "accepted": matched, "send_verified": False,
+            "verification": "sender_domain_verified" if matched else "sender_domain_unconfirmed"}
 
 
 def session_path():
@@ -491,7 +508,8 @@ def ask_bool(label, default):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("status", "configure", "verify", "disconnect", "notifications"):
+    commands.add_parser("verify").add_argument("--domain-id")
+    for action in ("status", "configure", "disconnect", "notifications"):
         commands.add_parser(action)
     send = commands.add_parser("send")
     send.add_argument("--to", required=True)
@@ -515,7 +533,8 @@ def main():
         elif args.action == "verify":
             # Report native scope limitations of sending-only keys. Never send a
             # message to test credentials.
-            result = verify(config(path)["api_key"])
+            data = config(path)
+            result = verify_domain(data, args.domain_id) if args.domain_id is not None else verify(data["api_key"])
         elif args.action == "send":
             data = config(path)
             message = sys.stdin.read(16385)

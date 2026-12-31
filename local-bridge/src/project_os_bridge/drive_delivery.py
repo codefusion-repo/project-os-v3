@@ -119,6 +119,19 @@ class DrivePublisher:
         data = self._json("GET", API + "/about", params={"fields": "user(permissionId)"})
         return drive_id(data.get("user", {}).get("permissionId"))
 
+    def check_destination(self, owner, folder):
+        """Bind the OAuth user and the exact folder without reserving an ID or uploading."""
+        if self.owner() != drive_id(owner):
+            raise DriveDeliveryError("DRIVE_ACCOUNT_MISMATCH")
+        obj = self._file(folder, "id,mimeType,trashed,capabilities(canAddChildren)")
+        if (obj.get("id") != folder or obj.get("mimeType") != FOLDER_MIME
+                or obj.get("trashed") is not False):
+            raise DriveDeliveryError("DRIVE_FOLDER_UNAVAILABLE")
+        capabilities = obj.get("capabilities")
+        if not isinstance(capabilities, dict) or capabilities.get("canAddChildren") is not True:
+            raise DriveDeliveryError("DRIVE_ADD_UNCONFIRMED")
+        return {"owner_match": True, "folder_match": True, "can_add_children": True, "uploaded": False}
+
     def require_folder(self, folder):
         obj = self._file(folder, "id,name,parents,mimeType,trashed")
         if (obj.get("id") != folder or obj.get("mimeType") != FOLDER_MIME
@@ -356,6 +369,9 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    check = commands.add_parser("verify", help="Check my permission ID and an existing destination without upload")
+    check.add_argument("--owner", required=True)
+    check.add_argument("--folder", required=True)
     commands.add_parser("reserve")
     folder = commands.add_parser("create-folder")
     folder.add_argument("--file-id", required=True)
@@ -389,7 +405,9 @@ def main():
             return
         client = DrivePublisher(credential_path())
         try:
-            if args.action == "reserve":
+            if args.action == "verify":
+                result = client.check_destination(args.owner, args.folder)
+            elif args.action == "reserve":
                 result = {"file_id": client.reserve()}
             elif args.action == "create-folder":
                 result = client.create_folder(args.file_id, args.name, parent=args.parent)
