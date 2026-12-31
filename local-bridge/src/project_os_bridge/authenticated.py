@@ -423,7 +423,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     @mcp.tool(annotations=Read)
     async def methodology_context(expected_revision: StrictStr | None = None) -> dict:
-        """Read only PROJECT_OS.md at the verified installed revision. Optionally require an exact SHA."""
+        """Read the effective PROJECT_OS.md. A local edit has an official base blob and a separate SHA-256."""
         return await call(lambda: installed_context(expected_revision=expected_revision))
 
     def maintenance_authorized():

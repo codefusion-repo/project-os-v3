@@ -223,6 +223,25 @@ def methodology():
     return text
 
 
+def verified_methodology():
+    choose_sources()
+    return SOURCE_VERSION, methodology()
+
+
+def effective_methodology():
+    revision, original = verified_methodology()
+    store = load_tool("methodology_store", relative="local-bridge/src/project_os_bridge/methodology_store.py")
+    pin = os.environ.get(store.PIN) if "PROJECT_OS_JOB_EVIDENCE" in os.environ else None
+    text, identity = store.effective(original, token=pin)
+    header = f"PROJECT_OS.md @ {revision}"
+    if identity:
+        raw = original.encode()
+        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+        header += (f" · original {blob} · local {identity['local_version']}"
+                   f" · sha256 {identity['effective_sha256']}")
+    return header, text
+
+
 def local_methodology_changed():
     if not SOURCE_VERSION:
         return False
@@ -1102,9 +1121,14 @@ def main(argv=None):
         if args.methodology:
             if argv != ['--methodology']:
                 parser.error('--methodology se ejecuta sin otras opciones')
-            choose_sources()
-            text = methodology()
-            print(f'PROJECT_OS.md @ {SOURCE_VERSION}')
+            try:
+                header, text = effective_methodology()
+            except (OSError, ValueError) as exc:
+                if isinstance(exc, (InputError, project_local.ProjectError)):
+                    raise
+                print("No se pudo validar la metodología local. Revisa Project OS en la TUI.", file=sys.stderr)
+                return 1
+            print(header)
             print(text, end='')
             return 0
         if args.providers:

@@ -2808,7 +2808,7 @@ class VisualPresentation(unittest.TestCase):
         first, second = ui.menu.call_args_list
         self.assertEqual(first.args[0], "Menú principal")
         self.assertEqual([key for key, _ in first.args[1]],
-                         ["codex", "claude", "agy", "projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
+                         ["codex", "claude", "agy", "projects", "methodology", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
         self.assertTrue(all(" — " in label for _, label in first.args[1]))
         self.assertEqual(dict(first.args[1])["projects"], "Proyectos — Gestionar la memoria de los agentes")
         self.assertEqual(first.kwargs["descriptions"], [

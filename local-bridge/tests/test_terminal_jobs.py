@@ -43,6 +43,65 @@ class TerminalJobs(unittest.TestCase):
     def status(self, ident):
         return self.jobs.get(self.actor, ident)
 
+    def test_job_keeps_its_private_edition_after_a_new_save(self):
+        from project_os_bridge import methodology_store as store
+        with patch.dict(os.environ, HOME=str(self.root)):
+            command = [sys.executable, "-IB", "-c",
+                       "import os; print(os.environ['LUCHTAR_METHODOLOGY_VERSION'])"]
+            first = self.submit(command, "original")
+            verify = lambda: ("a" * 40, "Original")
+            sections = [[["", ""], [["Original", "Private note"]]]]
+            version = store.save(sections, store.current(), *verify(), verify)
+            middle = self.submit(command, "local")
+            self.assertEqual(self.submit(command, "original"), first)
+            sections[0][1][0][1] = "Other"
+            newest = store.save(sections, version, *verify(), verify)
+            last = self.submit(command, "latest")
+            self.assertNotIn(b"Private note", self.jobs.db.read_bytes())
+            run_pending(self.jobs, enabled=lambda: True)
+            for ident, expected in ((first, store.OFFICIAL), (middle, version), (last, newest)):
+                result = self.jobs.evidence(self.actor, ident, "stdout", 0, 1024)
+                self.assertEqual(result["state"], "SUCCEEDED")
+                self.assertEqual(result["log"]["text"].strip(), expected)
+            self.assertEqual(store.effective("Original", token=version)[0], "Private note")
+
+    def test_active_job_and_queued_sibling_keep_snapshot_during_save(self):
+        from project_os_bridge import methodology_store as store
+        with patch.dict(os.environ, HOME=str(self.root)):
+            verify = lambda: ("a" * 40, "base")
+            pending = [[["", ""], [["base", "v1"]]]]
+            before = store.save(pending, store.current(), *verify(), verify)
+            script = """import os, time, pathlib
+pathlib.Path('running').touch()
+for _ in range(200):
+    if pathlib.Path('release').exists():
+        break
+    time.sleep(.05)
+print(os.environ['LUCHTAR_METHODOLOGY_VERSION'])
+"""
+            cmd = [sys.executable, "-IB", "-c", script]
+            first = self.submit(cmd, "one")
+            second = self.submit(cmd, "two")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                owner = pool.submit(run_pending, self.jobs, enabled=lambda: True)
+                try:
+                    for _ in range(100):
+                        if (self.cwd / "running").exists():
+                            break
+                        time.sleep(.05)
+                    self.assertTrue((self.cwd / "running").exists())
+                    self.assertEqual(self.status(first)["state"], "RUNNING")
+                    self.assertEqual(self.status(second)["state"], "QUEUED")
+                    pending[0][1][0][1] = "v2"
+                    after = store.save(pending, before, *verify(), verify)
+                    third = self.submit(cmd, "three")
+                finally:
+                    (self.cwd / "release").touch()
+                owner.result(timeout=20)
+            for ident, token in [(first, before), (second, before), (third, after)]:
+                output = self.jobs.evidence(self.actor, ident, "stdout", 0, 1024)
+                self.assertEqual(output["log"]["text"].strip(), token)
+
     def test_android_reconnect_and_direct_access_from_sibling_job(self):
         from project_os_bridge import android
         if ctypes.CDLL(None).syscall(444, 0, 0, 1) < 4:

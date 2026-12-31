@@ -11,7 +11,7 @@ import sqlite3
 import uuid
 
 if __package__:
-    from . import job_tracking
+    from . import job_tracking, methodology_store
     from .private_paths import private_directory, private_file
 else:
     # The stopped-unit coordinator also checks the queue with host Python.
@@ -328,6 +328,8 @@ class Jobs:
                         raise ValueError("CWD_UNAVAILABLE")
             except (OSError, RuntimeError):
                 raise ValueError("CWD_UNAVAILABLE") from None
+            # Resolve once, after idempotent replay. Never store the private Markdown in the queue.
+            payload["methodology_version"] = methodology_store.current()
             ident = uuid.uuid4().hex
             conn.execute("""INSERT INTO jobs (id,principal,request_key,input_digest,cwd,input,mode,
                             stdin_bytes,label,state,created_at) VALUES (?,?,?,?,?,?,?,?,?,'QUEUED',?)""",

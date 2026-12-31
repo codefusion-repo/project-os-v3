@@ -50,6 +50,7 @@ Cada fila describe el resultado comprobable y su fuente. La apertura usa la [TUI
 | Sesión, permisos y proveedor activo | Ruta | Sim | Ruta | Parcial | Integraciones de `Codex`, `Claude Code`, `Antigravity CLI`, `Git y GitHub` y `Local Bridge`. Identidad de cuenta en #232 |
 | Consulta de GitHub sobre el origen autorizado | Sim | Sim | Sim | Real | `github-read` contrasta el nombre del repositorio. El acceso a otro recurso exige una autorización aparte |
 | Transporte, túnel y vinculación de conversación | — | — | — | Ruta | Exclusivos del acceso remoto de ChatGPT. La terminal local no necesita iniciar una conversación |
+| Edición desde la TUI del operador con `methodology` | — | — | — | — | El operador guarda la personalización local y los agentes reciben solo la lectura efectiva |
 | Apertura y revisión con `--methodology` | Real | Sim | Real | Real | `methodology_context` |
 | Recuperar decisiones con `memory` en un encargo | Real | Sim | Real | Real | `memory_context`. Se comprueba el proyecto, la revisión y los repositorios |
 | Proponer decisiones | Ruta | Ruta | Ruta | Ruta | `memory_suggest`. #332 cubre comparación, antecedentes y conflictos con datos de prueba |
