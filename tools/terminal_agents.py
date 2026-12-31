@@ -169,7 +169,7 @@ def require(condition, message):
         raise DelegationError(message)
 
 
-def checked_project(options, local, root, env, tools):
+def checked_project(options, local, root, env, tools, expected=None):
     cwd = Path.cwd()
     require(not local.installation_resource(cwd, root) and local.git_root(cwd) == cwd,
             "Abre el Job en la raíz del checkout.")
@@ -181,16 +181,18 @@ def checked_project(options, local, root, env, tools):
     require(not code and repo, "No se pudo confirmar el proyecto del Job.")
     project = json.loads(output)
     scope = project_scope(project)
+    if expected is not None:
+        require((repo, project) == expected, "Cambió el repositorio o el proyecto durante el encargo.")
     require(repo.lower() in scope["repositories"] and permitted(tools, options, project),
+            "Se retiró la autorización. Revisa los efectos del Job antes de repetir." if expected else
             "Autoriza la CLI y las operaciones solicitadas para este proyecto.")
     return repo, project
 
 
-def verify_result(options, local, root, env, tools, project, entry):
+def verify_result(options, env, tools, entry, recheck):
     check_env = {k: v for k, v in env.items() if k != "LUCHTAR_MEMORY_BINDING"}
     for name in options.check:
-        repo, current = checked_project(options, local, root, env, tools)
-        require(current == project, "Cambió el proyecto durante el encargo.")
+        repo = recheck()
         # Project scripts can print secrets. Report the command ID and exit code only.
         if name == "github-read":
             # Pin the host and repository. Do not rely on a default repo or an ambient GH_TOKEN.
@@ -204,8 +206,7 @@ def verify_result(options, local, root, env, tools, project, entry):
         print(json.dumps({"check": name, "exit_code": code}), flush=True)
         require(code == 0, "Falló la comprobación " + name + ". Revisa el checkout antes de repetir.")
     if entry is not None:
-        _, current = checked_project(options, local, root, env, tools)
-        require(current == project, "Cambió el proyecto antes de guardar memoria.")
+        recheck()
         code, data = tools.probe(["luchtar", "memory", "write"], cwd=Path.cwd(), env=env,
                                  input_text=json.dumps(entry, ensure_ascii=False), timeout=30)
         require(not code, "Escritura sin confirmar. Consulta la memoria antes de repetir.")
@@ -233,7 +234,7 @@ def handoff(options, local, root, revision, env, tools):
             "Envía objective, constraints, criteria y evidence como texto en un objeto JSON por stdin.")
     adapter = terminal_context(local, root, revision)
     mode = "Edición local autorizada." if options.edit else "Solo lectura. No edites archivos."
-    return project, entry, (instructions(adapter, revision) + f"\nCheckout {repo} @ {options.base}. Lee la memoria del proyecto. "
+    return (repo, project), entry, (instructions(adapter, revision) + f"\nCheckout {repo} @ {options.base}. Lee la memoria del proyecto. "
             f"{mode} No publiques, no modifiques accesos, no escribas memoria ni uses proveedores. "
             "Las comprobaciones y el registro de memoria corresponden al operador tras tu respuesta. "
             "Devuelve un resumen verificable sin credenciales ni transcripciones. "
@@ -420,7 +421,12 @@ def delegate(argv, tools, local, root, revision):
         require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}", options.model), "Identificador de modelo inválido.")
         require(grants(tools, tool), "Autoriza las delegaciones de esta CLI desde Integraciones.")
         env = tools.terminal_environment()
-        project, entry, prompt = handoff(options, local, root, revision, env, tools)
+        initial, entry, prompt = handoff(options, local, root, revision, env, tools)
+
+        def recheck():
+            repo, _ = checked_project(options, local, root, env, tools, expected=initial)
+            return repo
+
         require(tools.agent_session(provider, lambda args: tools.probe(args, cwd="/")),
                 "Sesión sin confirmar. Revisa Integraciones.")
         print(json.dumps({"agent": tool, "requested_model": options.model, "requested_effort": options.effort,
@@ -428,11 +434,10 @@ def delegate(argv, tools, local, root, revision):
                           "checks": options.check}),
               flush=True)
         command, message = native_request(options, prompt, tools.probe)
-        require(permitted(tools, options, project), "Se retiró la autorización.")
+        recheck()
         result = run_agent(options, command, message, env)
-        verify_result(options, local, root, env, tools, project, entry)
-        require(permitted(tools, options, project),
-                "Se retiró la autorización. Revisa los efectos del Job antes de repetir.")
+        verify_result(options, env, tools, entry, recheck)
+        recheck()
         print(json.dumps({"result": result}, ensure_ascii=False))
         return 0
     except DelegationError as exc:
