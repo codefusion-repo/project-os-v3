@@ -71,6 +71,30 @@ class LocalMethodology(unittest.TestCase):
         self.operate([1, 1, "restore", "back", "save"])
         self.assertEqual(store.effective(SOURCE), (SOURCE, None))
 
+    def test_previous_edition_keeps_deleted_and_modified_neighbors_distinct(self):
+        self.operate([1, 0, "delete", 1, "edit", "back", "save"], ["- Modificada"])
+        self.operate(["reset", "save"], approvals=[True, True])
+        self.operate(["previous", "save"], approvals=[True, True])
+        self.operate([1, 0, "restore", "back", "save"])
+        self.assertEqual(self.read(), SOURCE.replace("- B", "- Modificada"))
+
+    def test_section_edit_preserves_deleted_slots_and_local_additions(self):
+        self.operate([1, 0, "delete", 1, "edit", "add", "back", "save"], ["- Modificada", "- Propia"])
+        self.operate([1, "edit", "back", "save"], ["## Otro\n\n- Modificada\n\n- Propia\n\n"])
+        self.operate([1, 0, "restore", "back", "save"])
+        expected = SOURCE.replace("## Uno", "## Otro").replace("- B", "- Modificada\n\n- Propia")
+        self.assertEqual(self.read(), expected)
+        self.operate([1, 1, "restore", 2, "delete", "back", "save"])
+        self.assertEqual(self.read(), SOURCE.replace("## Uno", "## Otro"))
+
+    def test_pasted_instructions_can_be_edited_independently(self):
+        self.operate([1, "add", "back", "save"], ["- Primera\n  - anidada\n- Segunda"])
+        items = store.edition(store.current())["sections"][1][1]
+        self.assertEqual([text for old, text in items if old is None],
+                         ["- Primera\n  - anidada\n", "- Segunda\n\n"])
+        self.operate([1, 3, "delete", "back", "save"])
+        self.assertEqual(self.read(), SOURCE.replace("## Dos", "- Primera\n  - anidada\n## Dos"))
+
     def test_sections_and_undo_full_reset(self):
         self.operate(["add", 1, "delete", 2, "edit", "back", "save"],
                      ["## Nueva\n\nTexto\n", "## Otro\n\nEditada\n"])

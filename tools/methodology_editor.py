@@ -105,12 +105,35 @@ def change_block(ui, blocks, index):
         value = ui.markdown("Editar instrucción", new)
         if value is None or value == new:
             return
-    if not value.strip() or len(split(value)) != 1:
-        raise ValueError("Escribe una instrucción sin encabezado de sección.")
     if index == "add":
-        blocks.append([None, value.rstrip("\n") + "\n\n"])
+        index = len(blocks)
+        suffix = "\n\n"
     else:
-        blocks[index][1] = value.rstrip("\n") + (new[len(new.rstrip("\n")):] or "\n")
+        suffix = new[len(new.rstrip("\n")):] or "\n"
+    content = split(value.rstrip("\n") + suffix)
+    if not value.strip() or len(content) != 1:
+        raise ValueError("Escribe instrucciones sin encabezado de sección.")
+    prefix, instructions = content[0]
+    instructions[0] = prefix + instructions[0]
+    blocks[index:index + 1] = update_blocks(blocks[index:index + 1], instructions)
+
+
+def update_blocks(items, edited):
+    """Align edits with visible text. Deleted originals have no line in the editor."""
+    visible = [text for _, text in items if text is not None]
+    remaining = iter(items)
+    for before, after in pairs(visible, edited):
+        if before is None:
+            yield [None, after]
+            continue
+        for original, current in remaining:
+            if current is None:
+                yield [original, None]
+                continue
+            if original is not None or after is not None:
+                yield [original, after]
+            break
+    yield from remaining
 
 
 def edit_section(ui, store, sections, index):
@@ -131,8 +154,7 @@ def edit_section(ui, store, sections, index):
         sections.append([[None, heading], [[None, b] for b in blocks]])
     else:
         (old, _), items = sections[index]
-        original = [a for a, _ in items if a is not None]
-        sections[index] = [[old, heading], [list(p) for p in pairs(original, blocks)]]
+        sections[index] = [[old, heading], list(update_blocks(items, blocks))]
 
 
 def section_menu(ui, store, sections, index):
@@ -230,10 +252,14 @@ def edit(ui, store, verified):
                     "Guardada" if choice == "current" else "Original")
         elif choice == "previous":
             prior = store.edition(latest["parent"])
-            value = store.render(prior["sections"]) if prior and prior["sections"] is not None else original
+            previous = prior["sections"] if prior else None
+            value = store.render(previous) if previous is not None else original
             preview(ui, text, value, "Borrador")
             if ui.confirm("Usar la versión anterior como borrador"):
-                sections = compare(original, value)
+                if previous is not None and store.render(previous, 0) == original:
+                    sections = previous
+                else:
+                    sections = compare(original, value)
         elif choice == "reset":
             if ui.confirm("Restaurar todas las secciones", ["Se descartarán también las adiciones locales."]):
                 sections = compare(original, original)
