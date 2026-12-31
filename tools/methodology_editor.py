@@ -7,7 +7,7 @@ import re
 TITLE = "Project OS · Metodología local"
 HEADING = re.compile(r"^ {0,3}##[ \t]+\S")
 FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})")
-ITEM = re.compile(r"^(?:[-+*]|\d+[.)])[ \t]+")
+ITEM = re.compile(r"^ {0,3}(?:[-+*]|\d+[.)])[ \t]+")
 
 
 def split(text):
@@ -66,24 +66,50 @@ def pairs(before, after, key=str):
             yield from zip_longest(before[i:j], after[k:end])
 
 
-def section_key(heading, blocks):
-    return (heading, "".join(blocks)) if heading is not None else None
+def slot_keys(values, previous, column, key):
+    """Map each side to its own history. A deletion and an addition have distinct slots."""
+    visible = [(i, pair[column]) for i, pair in enumerate(previous) if pair[column] is not None]
+    keys = [key(value) for value in values]
+    matcher = SequenceMatcher(None, [text for _, text in visible], keys)
+    slots = [(None, text) for text in keys]
+    for old, new, length in matcher.get_matching_blocks():
+        for offset in range(length):
+            slots[new + offset] = (visible[old + offset][0], None)
+    return slots
+
+
+def reconcile(before, after, previous, key=str):
+    if previous is None:
+        for left, right in pairs(before, after, key):
+            yield left, right, None
+        return
+
+    left = slot_keys(before, previous, 0, key)
+    right = slot_keys(after, previous, 1, key)
+    for tag, i, j, k, end in SequenceMatcher(None, left, right).get_opcodes():
+        if tag == "equal":
+            for index in range(i, j):
+                slot, _ = left[index]
+                yield before[index], after[k + index - i], slot
+        else:
+            # Never infer a replacement from position when merging two editions.
+            for value in before[i:j]:
+                yield value, None, None
+            for value in after[k:end]:
+                yield None, value, None
 
 
 def compare(original, edited, previous=()):
-    # A merge in a different section must not reconstruct known slots from visible text.
-    known = {}
-    for headings, items in previous:
-        key = tuple(section_key(h, (pair[i] for pair in items if pair[i] is not None))
-                    for i, h in enumerate(headings))
-        known[key] = items if key not in known else None
+    headings = [pair for pair, _ in previous] if previous and original != edited else None
     result = []
-    for left, right in pairs(split(original), split(edited), lambda s: s[0].strip()):
+    for left, right, slot in reconcile(split(original), split(edited), headings, lambda section: section[0]):
         a, before = left or (None, [])
         b, after = right or (None, [])
-        items = known.get((section_key(a, before), section_key(b, after)))
-        if items is None:
-            items = [list(pair) for pair in pairs(before, after)]
+        # A new heading during a merge has no known slots. Match only identical blocks.
+        prior = () if headings else None
+        if slot is not None:
+            prior = previous[slot][1]
+        items = [[old, new] for old, new, _ in reconcile(before, after, prior)]
         result.append([[a, b], items])
     return result
 
@@ -121,6 +147,8 @@ def change_block(ui, blocks, index):
             actions.append(("delete", "Descartar adición" if old is None else "Eliminar instrucción"))
         if old is not None and old != new:
             actions.append(("restore", "Restaurar instrucción oficial"))
+            if new is not None:
+                actions.append(("restore_keep", "Restaurar y conservar mi texto como adición"))
         choice = ui.menu("Instrucción · " + status(old, new), actions + [("back", "Volver")],
                          descriptions=(new or old).splitlines(), review_scope=True)
         if choice == "delete":
@@ -129,7 +157,9 @@ def change_block(ui, blocks, index):
             else:
                 blocks[index][1] = None
             return
-        if choice == "restore":
+        if choice in ("restore", "restore_keep"):
+            if choice == "restore_keep":
+                blocks.insert(index + 1, [None, new])
             blocks[index][1] = old
             return
         if choice != "edit":

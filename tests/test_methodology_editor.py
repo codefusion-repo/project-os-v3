@@ -106,6 +106,66 @@ class LocalMethodology(unittest.TestCase):
         self.operate([1, 1, "restore", "back", "save"])
         self.assertEqual(self.read(), self.original)
 
+    def resolve_change(self, before, after):
+        merged = self.read().replace(before, after)
+        self.original = self.original.replace(before, after)
+        self.revision = "b" * 40
+        self.operate(["merge", "save"], [merged])
+        self.assertEqual(self.read(), merged)
+
+    def test_merge_in_same_section_keeps_deleted_rule_and_addition_separate(self):
+        self.operate([1, 1, "delete", "add", "back", "save"], ["- Local"])
+        self.resolve_change("- A\n", "- Oficial\n")
+        self.operate([1, 1, "restore", "back", "save"])
+        self.assertEqual(self.read(), self.original.replace("## Dos", "- Local\n\n## Dos"))
+
+    def test_new_official_title_does_not_pair_independent_instructions_by_position(self):
+        self.operate([1, 1, "delete", "add", "back", "save"], ["- Local"])
+        self.resolve_change("## Uno", "## Título nuevo")
+        self.operate([1, 1, "restore", "back", "save"])
+        self.assertEqual(self.read(), self.original.replace("## Dos", "- Local\n\n## Dos"))
+
+    def test_merge_retains_independent_last_section(self):
+        self.operate([2, "delete", "add", "save"], ["## Personal\n\n- Local\n"])
+        self.resolve_change("- A\n", "- Oficial\n")
+        self.operate([2, "restore", "save"])
+        self.assertEqual(self.read(), self.original + "## Personal\n\n- Local\n")
+
+    def test_merge_keeps_renamed_section_with_reused_title(self):
+        self.original += "## Tres\n\n- Final\n"
+        self.operate([1, "delete", 2, "edit", "back", "save"], ["## Uno\n\n- Local\n\n"])
+        self.resolve_change("- Final", "- Actualizada")
+        self.operate([1, "restore", "save"])
+        self.assertEqual(self.read(), self.original.split("## Dos")[0] + "## Uno\n\n- Local\n\n## Tres\n\n- Actualizada\n")
+
+    def test_indented_siblings_can_be_removed_and_restored_independently(self):
+        for spaces in range(4):
+            with self.subTest(spaces=spaces):
+                pad = " " * spaces
+                first = f"{pad}- Primera\n{pad}  - Hija\n"
+                last = f"{pad}- Segunda\n"
+                code = f"{pad}- ~~~sh\n{pad}  ## literal\n{pad}  ~~~\n"
+                self.assertEqual(editor.split(first + code + last)[0][1], [first, code, last])
+        self.operate(["add", "save"], ["## Lista\n  - Primera\n  - Segunda\n"])
+        self.operate([3, 0, "delete", "back", "save"])
+        self.assertEqual(self.read(), SOURCE + "## Lista\n  - Segunda\n")
+        self.original = SOURCE + "## Oficial\n  - Uno\n  - Dos\n"
+        (self.home / "indented").mkdir()
+        with patch.dict(os.environ, HOME=str(self.home / "indented")):
+            self.operate([3, 0, "delete", "back", "save"])
+            self.assertEqual(self.read(), self.original.replace("  - Uno\n", ""))
+            self.operate([3, 0, "restore", "back", "save"])
+            self.assertEqual(self.read(), self.original)
+
+    def test_legacy_pair_can_restore_original_without_discarding_edited_text(self):
+        sections = editor.compare(SOURCE, SOURCE)
+        items = sections[1][1]
+        items[0][1], items[1][1] = "- Local\n\n", None
+        token = store.save(sections, store.current(), self.revision, SOURCE, self.verified)
+        self.operate([1, 0, "restore_keep", "back", "save"])
+        self.assertEqual(self.read(), SOURCE.replace("- B", "- Local"))
+        self.assertEqual(store.edition(store.current())["parent"], token)
+
     def test_combined_section_edit_never_assigns_a_replacement_to_the_wrong_neighbor(self):
         self.operate([1, "edit", "back", "save"], ["## Uno\n\n- Editada\n\n"])
         self.operate([1, 0, "restore", "back", "save"])

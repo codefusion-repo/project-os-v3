@@ -25,6 +25,7 @@ class Agents(unittest.TestCase):
         self.admin = tui.Administration(selector, setup, ui=self.ui)
         self.admin.project_candidates = Mock(return_value=({}, False))
         self.agents = self.admin.agents
+        self.enterContext(patch.object(self.agents.secrets, "token_hex", return_value="challenge"))
         self.admin.agent_methodology = Mock(return_value=(REVISION, None))
         self.enterContext(patch.object(self.admin.local, "managed_revision", return_value=REVISION))
         self.document = self.enterContext(patch.object(self.admin.local, "git_document", return_value="Adapter"))
@@ -34,6 +35,10 @@ class Agents(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "PATH": "/bin", "OPENAI_API_KEY": "dummy",
                                                 "PROJECT_OS_JOB_EVIDENCE": "test", "LUCHTAR_MEMORY_BINDING": "demo"},
                                      clear=True))
+
+    def completed(self, result, *, edition=None, challenge="challenge", status="completed"):
+        receipt = self.agents.reading_receipt(challenge, REVISION, edition)
+        return json.dumps(dict(status=status, receipt=receipt, result=result))
 
     def grant(self, tool="claude"):
         self.agents.save_grants(setup, tool, {}, {"Demo": self.agents.project_scope(PROJECT)})
@@ -254,7 +259,7 @@ class Agents(unittest.TestCase):
         self.grant()
         self.delegation_probes()
         local = self.checkout()
-        with patch.object(self.agents, "run_agent", return_value="DONE") as run:
+        with patch.object(self.agents, "run_agent", return_value=self.completed("DONE")) as run:
             self.assertEqual(self.invoke(local=local, kit=kit), 0, self.err.getvalue())
             self.assertIn(REVISION, run.call_args.args[2]["message"]["content"])
             local.git_document.assert_called_once_with(self.admin.root, kit, "adapters/terminal-agent.md", isolated=True)
@@ -265,7 +270,7 @@ class Agents(unittest.TestCase):
 
         def switch_edition(*args):
             self.admin.agent_methodology.return_value = (REVISION, {"local_version": "c" * 64})
-            return "PRIVATE"
+            return self.completed("PRIVATE")
 
         with patch.object(self.agents, "run_agent", side_effect=switch_edition):
             self.assertEqual(self.invoke(), 1)
@@ -280,7 +285,7 @@ class Agents(unittest.TestCase):
                 with self.subTest(tool=tool, stage=stage):
                     def conflict(*args):
                         self.admin.agent_methodology.side_effect = ValueError("METHODOLOGY_BASE_CHANGED")
-                        return "Stopped"
+                        return self.completed("Stopped")
 
                     def probe(command, **kwargs):
                         if command == ["luchtar", "memory", "scope"]:
@@ -296,7 +301,7 @@ class Agents(unittest.TestCase):
                     self.probe.side_effect = probe
                     with (patch.object(setup, "agent_session", return_value=True),
                           patch.object(self.agents, "native_request", return_value=([], {})),
-                          patch.object(self.agents, "run_agent", return_value="DONE") as run):
+                          patch.object(self.agents, "run_agent", return_value=self.completed("DONE")) as run):
                         if stage == "during":
                             run.side_effect = conflict
                         task = dict(TASK, memory={"summary": "test"})
@@ -307,11 +312,56 @@ class Agents(unittest.TestCase):
                         self.assertNotIn('"result"', self.out.getvalue())
                         self.assertIn("metodología", self.err.getvalue())
 
+    def test_only_matching_selector_read_can_confirm_the_job(self):
+        edition = {"local_version": "a" * 64, "effective_sha256": "b" * 64}
+        with patch.object(selector, "read_methodology", return_value=(REVISION, "base", "local", edition)):
+            ordinary, _ = selector.effective_methodology()
+            with patch.dict(os.environ, LUCHTAR_READING_CHALLENGE="challenge"):
+                header, text = selector.effective_methodology()
+        self.assertNotIn("receipt", ordinary)
+        self.assertEqual(text, "local")
+        self.assertTrue(header.startswith(ordinary + " · receipt "))
+        receipt = header.split(" · receipt ")[1]
+        response = json.dumps(dict(status="completed", receipt=receipt, result="OK"))
+        verify = self.agents.completed_result
+        self.assertEqual(verify(response, receipt), "OK")
+        for revision, identity in ((REVISION, None), ("c" * 40, edition),
+                                   (REVISION, dict(edition, local_version="d" * 64)),
+                                   (REVISION, dict(edition, effective_sha256="e" * 64))):
+            with self.assertRaises(self.agents.DelegationError):
+                verify(response, self.agents.reading_receipt("challenge", revision, identity))
+
+    def test_stop_or_missing_client_receipt_never_triggers_checks_or_memory(self):
+        scope = dict(self.agents.project_scope(PROJECT), operations=["record"], checks=["github-read"])
+        for tool in ("claude", "agy", "codex"):
+            self.agents.save_grants(setup, tool, {}, {"Demo": scope})
+            ambiguous = '{"status":"stopped",' + self.completed("PRIVATE")[1:]
+            for response in ("Me detuve", "{}", ambiguous, self.completed("PRIVATE", status="stopped"),
+                             self.completed("PRIVATE", challenge="previous"),
+                             self.completed("PRIVATE", edition={"local_version": "b" * 64}),
+                             self.completed(" "), '{"status":"completed","result":"PRIVATE"}',
+                             '{"status":"stopped","receipt":"other","result":"PRIVATE"}',
+                             '{"status":"completed","receipt":"other","result":"PRIVATE"}'):
+                with self.subTest(tool=tool, response=response):
+                    self.probe.reset_mock()
+                    self.delegation_probes((0, '{"nameWithOwner":"demo/app"}'), (0, '{"version":2}'))
+                    with (patch.object(setup, "agent_session", return_value=True),
+                          patch.object(self.agents, "native_request", return_value=([], {})),
+                          patch.object(self.agents, "run_agent", return_value=response) as run):
+                        task = dict(TASK, memory={"summary": "test"})
+                        code = self.invoke(tool, task=task, check="github-read", extra=["--record"])
+                        run.assert_called_once()
+                        self.assertEqual(code, 1)
+                        self.assertNotIn("PRIVATE", self.out.getvalue())
+                        self.assertNotIn("memory_version", self.out.getvalue())
+                        for call in self.probe.call_args_list:
+                            self.assertEqual(call.args[0], ["luchtar", "memory", "scope"])
+
     def test_codex_uses_catalog_session_and_explicit_sandbox(self):
         self.grant("codex")
         catalog = [{"slug": "gpt-demo", "supported_reasoning_levels": [{"effort": "medium"}]}]
         self.delegation_probes((0, ""), (0, json.dumps(catalog)))
-        with patch.object(self.agents, "run_codex", return_value="DONE") as run:
+        with patch.object(self.agents, "run_codex", return_value=self.completed("DONE")) as run:
             self.assertEqual(self.invoke("codex", "gpt-demo"), 0, self.err.getvalue())
             _, command, prompt, env = run.call_args.args
             self.assertEqual(command[:2], ["codex", "exec"])
@@ -357,7 +407,7 @@ class Agents(unittest.TestCase):
                  "checks": ["github-read"]}
         self.agents.save_grants(setup, "claude", {}, {"Demo": grant})
         note = {"summary": "OPERATOR_ONLY", "expected_version": 1, "request_key": "two"}
-        with patch.object(self.agents, "run_agent", return_value="DONE") as run:
+        with patch.object(self.agents, "run_agent", return_value=self.completed("DONE")) as run:
             for result in ("other/app", "demo/app"):
                 self.delegation_probes((0, json.dumps({"nameWithOwner": result})), (0, '{"version":2}'))
                 code = self.invoke(task={**TASK, "memory": note}, extra=["--edit", "--record"], check="github-read")
@@ -393,7 +443,7 @@ class Agents(unittest.TestCase):
         self.delegation_probes()
         init = {"type": "system", "subtype": "init", "cwd": str(Path.cwd()), "model": "claude-test",
                 "permissionMode": "default"}
-        result = {"type": "result", "subtype": "success", "is_error": False, "result": "914"}
+        result = {"type": "result", "subtype": "success", "is_error": False, "result": self.completed("914")}
         popen, process = self.simulate([init, {"type": "assistant", "message": {"model": "claude-test"}}, result])
         self.assertEqual(self.invoke(), 0, self.err.getvalue())
         command = popen.call_args.args[0]
@@ -415,7 +465,7 @@ class Agents(unittest.TestCase):
         self.grant()
         scope = self.agents.project_scope(PROJECT)
         self.probe.return_value = (0, json.dumps(PROJECT))
-        with patch.object(self.agents, "run_agent", return_value="PRIVATE") as native, \
+        with patch.object(self.agents, "run_agent", return_value=self.completed("PRIVATE")) as native, \
                 patch.object(self.agents.subprocess, "run") as run:
             self.assertEqual(self.invoke(check="python-tests"), 1)
             native.assert_not_called()
@@ -436,7 +486,7 @@ class Agents(unittest.TestCase):
         self.agents.save_grants(setup, "claude", {}, {"Demo": grant})
         tests = self.home / "tests"
         tests.mkdir()
-        with contextlib.chdir(self.home), patch.object(self.agents, "run_agent", return_value="DONE"):
+        with contextlib.chdir(self.home), patch.object(self.agents, "run_agent", return_value=self.completed("DONE")):
             for code in (0, 1):
                 (tests / "test_example.py").write_text(
                     "import os, unittest\nclass Example(unittest.TestCase):\n"
@@ -460,7 +510,7 @@ class Agents(unittest.TestCase):
         for check in (None, "npm-test"):
             self.agents.save_grants(setup, "claude", {}, {"Demo": scope})
             self.delegation_probes()
-            with patch.object(self.agents, "run_agent", return_value="PRIVATE") as native, \
+            with patch.object(self.agents, "run_agent", return_value=self.completed("PRIVATE")) as native, \
                     patch.object(self.agents.subprocess, "run") as run:
                 run.return_value.returncode = 0
                 last_step = run if check else native
@@ -475,7 +525,7 @@ class Agents(unittest.TestCase):
         self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, ""), (0, json.dumps(PROJECT)),
                                        (0, json.dumps(dict(PROJECT, revision=3)))]
         with patch.object(self.agents, "native_request", return_value=([], {})), \
-                patch.object(self.agents, "run_agent", return_value="PRIVATE"), \
+                patch.object(self.agents, "run_agent", return_value=self.completed("PRIVATE")), \
                 patch.object(self.agents.subprocess, "run") as run:
             self.assertEqual(self.invoke("agy", "gemini-test-medium", check="npm-test"), 1)
             run.assert_not_called()
@@ -521,7 +571,7 @@ class Agents(unittest.TestCase):
         self.agents.save_grants(setup, tool, self.agents.grants(setup, tool), {"Demo": grant})
         self.probe.side_effect = probe
         with patch.object(self.agents, "native_request", return_value=([], {})) as prepare, \
-                patch.object(self.agents, "run_agent", return_value="PRIVATE") as native, \
+                patch.object(self.agents, "run_agent", return_value=self.completed("PRIVATE")) as native, \
                 patch.object(self.agents.subprocess, "run", return_value=Mock(returncode=0)) as check:
             if phase != "stable":
                 {"prepare": prepare, "inference": native, "last_check": check}[phase].side_effect = change
@@ -538,7 +588,7 @@ class Agents(unittest.TestCase):
 
         def change(*args):
             local.github_origin.return_value = "demo/other"
-            return "PRIVATE"
+            return self.completed("PRIVATE")
 
         self.delegation_probes(project=project)
         with patch.object(self.agents, "run_agent", side_effect=change) as native:
@@ -608,7 +658,7 @@ class Agents(unittest.TestCase):
         for success in (True, False):
             self.delegation_probes((0, ""), (0, model),
                                    (0, '{"status":"SUCCESS","num_turns":0,"command":{"data":{"current":"medium"}}}'))
-            last = {"status": "SUCCESS", "response": "914"} if success else {"status": "ERROR", "error": "quota"}
+            last = {"status": "SUCCESS", "response": self.completed("914")} if success else {"status": "ERROR", "error": "quota"}
             popen, process = self.simulate([init, {"event": "result", "result": last}])
             self.assertEqual(self.invoke("agy", model), 0 if success else 1, self.err.getvalue())
             self.assertEqual(popen.call_args.args[0][0], "agy")

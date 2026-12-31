@@ -271,6 +271,10 @@ def effective_methodology():
         blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
         header += (f" · original {blob} · local {identity['local_version']}"
                    f" · sha256 {identity['effective_sha256']}")
+    challenge = os.environ.get("LUCHTAR_READING_CHALLENGE")
+    if challenge and "PROJECT_OS_JOB_EVIDENCE" in os.environ:
+        agents = load_tool("terminal_agents")
+        header += " · receipt " + agents.reading_receipt(challenge, revision, identity)
     return header, text
 
 

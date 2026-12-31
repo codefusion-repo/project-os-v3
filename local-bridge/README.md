@@ -460,6 +460,8 @@ Tras restaurar el Bridge, usa en `--revision` el SHA que devuelve `luchtar --met
 
 La delegación valida la revisión y la edición del Job al prepararlo, antes de lanzar la CLI, antes de cada comprobación, antes de escribir memoria y antes de entregar el resultado. Un conflicto detiene los pasos restantes. Revisa los efectos ya realizados antes de repetir.
 
+En una delegación, la cabecera de `luchtar --methodology` añade un comprobante `receipt` específico de la ejecución, la revisión y la edición leída. El adaptador pide al cliente que confirme la finalización y devuelva el comprobante junto al resultado. Si se detiene, devuelve texto libre o presenta un comprobante diferente, el delegado termina con error antes de ejecutar comprobaciones o registrar memoria. Este intercambio interno mantiene el formato externo de `result`. Sirve para detectar discrepancias de contexto. El operador debe seguir verificando el trabajo realizado.
+
 El [punto de entrada de Browser Chat](../adapters/browser-chat.md) recupera [Project OS](../PROJECT_OS.md). Git, builds y los agentes comparten el terminal general. Desde las CLI, [Jobs de terminal](../docs/PRODUCT.md#jobs-de-terminal) utiliza el mismo motor.
 
 Para Codex CLI, Claude Code o Antigravity CLI, prepara el [permiso por proyecto](../README.md#delegar-desde-chatgpt). En la conversación vinculada, usa `submit_terminal_job` con `cwd` en la raíz del checkout, una clave de solicitud única y estos argumentos. Sustituye las revisiones por SHA completos y elige la CLI y el modelo exactos autorizados.
