@@ -230,6 +230,8 @@ En **Resultado y eventos** compara el modelo y el esfuerzo pedidos con los que l
 
 Para conservar un archivo de un Job usa `luchtar jobs register-artifact ID RUTA`. Busca su ID, tamaño y SHA-256 con `luchtar jobs list-artifacts ID`. Recupera la copia privada con `luchtar jobs get-artifact ID_ARTEFACTO` y comprueba `verified`. Para reanudar una descarga por páginas, usa `--cursor` con el último `next_cursor` confirmado. Decodifica cada página de base64 y comprueba el tamaño y SHA-256 del archivo reconstruido.
 
+Para probar un programa que admita el canal visual, usa `luchtar jobs submit --key prueba-1 --visual-plan capturas -- PROGRAMA < plan.json`. Con un archivo que contenga `[]` obtendrás la imagen inicial en `capturas/00.png`. Para una app Android instalada, sigue los pasos de [QA asistida](#qa-android-asistido).
+
 ### Seguir los Jobs del Bridge
 
 Con Local Bridge puedes seguir hasta siete Jobs independientes a la vez. Prueba la API mientras compilas la app en otro repositorio. Las tareas que comparten carpeta o subcarpetas esperan su turno. Solo un Job puede usar el canal Android a la vez. Los comandos directos de los agentes interactivos se ven en su terminal.

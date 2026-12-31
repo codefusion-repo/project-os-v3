@@ -23,7 +23,9 @@ def add_commands(commands):
     submit.add_argument("--agent", choices=AGENTS, help="Declared local submitting agent, never a permission")
     submit.add_argument("--cwd", default=os.getcwd())
     submit.add_argument("--create-cwd", action="store_true", help="Create the final directory at dispatch")
-    submit.add_argument("--stdin", action="store_true", help="Read up to 16 KiB of UTF-8 input")
+    source = submit.add_mutually_exclusive_group()
+    source.add_argument("--stdin", action="store_true", help="Read up to 16 KiB of UTF-8 input")
+    source.add_argument("--visual-plan", metavar="FOLDER", help="Read a JSON plan and save private producer frames")
     submit.add_argument("command", nargs=argparse.REMAINDER)
     actions.add_parser("run", help="Drain the standalone queue in the foreground")
     listing = actions.add_parser("list")
@@ -78,6 +80,9 @@ def operate(args, queue, actor):
 
 def submit(args, queue, actor, payload):
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if args.visual_plan is not None:
+        from . import visual_plan
+        command = visual_plan.command(args.visual_plan, command, payload)
     return queue.submit(actor, command, args.cwd, args.key, payload, args.label, create_cwd=args.create_cwd,
                         origin="local", initiator=args.agent or os.environ.get("LUCHTAR_TERMINAL_AGENT"))
 
@@ -95,7 +100,7 @@ def execute(args, root, maintenance, owner, *, enrich=lambda result, queue, acto
     if root != Path.home() / ".project-os-bridge":
         raise ValueError("INVALID_INSTANCE")
     payload = None
-    if args.operation == "submit" and args.stdin:
+    if args.operation == "submit" and (args.stdin or args.visual_plan is not None):
         data = sys.stdin.buffer.read(16385)
         if len(data) > 16384:
             raise ValueError("STDIN_LIMIT")

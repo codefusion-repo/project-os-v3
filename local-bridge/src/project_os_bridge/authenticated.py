@@ -44,6 +44,7 @@ from .maintenance import Maintenance, TERMINAL as MAINTENANCE_TERMINAL
 from .methodology import installed_context, installed_receipt
 from .readiness import read_metadata, verify_metadata
 from .security import Audit, RequestGate
+from .visual_plan import Control, Motion
 from .worker import reconcile, run_pending
 from .workos_auth import SCOPE, Verifier, load_config, private_directory, private_file
 
@@ -67,7 +68,6 @@ State = Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERR
 
 
 FrameId = Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
-Coordinate = Annotated[StrictInt, Field(ge=0, le=1000)]
 
 
 class WindowTarget(BaseModel):
@@ -108,24 +108,12 @@ class AndroidQA(BaseModel):
     package: Annotated[StrictStr, Field(max_length=255, pattern=PACKAGE_PATTERN)]
 
 
-class Point(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    x: Coordinate
-    y: Coordinate
-
-
-class Playback(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class Playback(Control):
     frame_id: FrameId
-    action: Literal["pause", "resume", "slow", "step"]
-    ticks: Annotated[StrictInt, Field(ge=1, le=60)] = 1
 
 
-class Gesture(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class Gesture(Motion):
     frame_id: FrameId
-    start: Point
-    end: Point | None = None
 
 
 class Filters(BaseModel):

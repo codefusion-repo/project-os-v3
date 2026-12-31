@@ -72,6 +72,20 @@ Para cada fila de la [matriz](../docs/PRODUCT.md#matriz-de-paridad-funcional), c
 13. Reutiliza recibos y validaciones de entregas si el contrato no cambió. Comprueba por separado el destino, la identidad del objeto, la huella o versión y el efecto externo. Ante un resultado incierto, consulta primero el estado remoto y conserva la clave original. Simula pérdida de respuesta de Play, Drive y Resend sin volver a publicar ni enviar. Registra qué parte cubre la prueba histórica y qué parte se ejecutó en el SHA actual.
 14. Para #336 usa una distribución de ensayo de la revisión integrada. Recorre instalación limpia, actualización, reparación y retorno al respaldo. Desde PowerShell y la TUI abre cada CLI en un proyecto registrado, una carpeta y un proyecto nuevo. Contrasta sesión, versión, cancelación y vuelta al menú. Simula pérdida de sesión, cuota agotada, desconexión, timeout y revocación durante la inferencia o la última comprobación. Antes de reanudar coteja por ID la cola y los efectos ya persistidos. Registra cada caso pendiente, incluido Claude Code cuando se usó un doble.
 
+#### Ensayo de SDK y control visual por CLI
+
+En cada proyecto sintético prepara un componente React Native, un juego Flame, una actividad Java y un componente C# en una escena de Unity. Pide cambiar el sufijo de una marca de cada fuente por la suma de A y B y sustituir los ticks del primer paso de un plan. Usa memoria y guía de ensayo y exige `--edit --check git-diff --check flutter-test --record`. Verifica que solo cambiaron los cinco archivos previstos antes de compilar. Comprueba la marca en el bundle Android sin bytecode, el JavaScript web, los DEX del APK y el AAB y el ensamblado del Player. No atribuyas al modelo las operaciones del controlador de prueba.
+
+Para reproducir el plan usa el entorno Python con el Bridge y la revisión de prueba disponibles. Desde el checkout, reserva una carpeta privada nueva fuera de Git como directorio de trabajo. Sustituye `DIRECTORIO` por su ruta absoluta. La prueba solo usa el productor sintético.
+
+```sh
+printf '%s\n' '[{"playback":{"action":"step","ticks":3}},{"gesture":{"start":{"x":100,"y":500},"end":{"x":900,"y":500}},"playback":{"action":"step","ticks":1}}]' |
+  luchtar jobs submit --key visual-1 --cwd DIRECTORIO --visual-plan frames -- \
+  "$(command -v python3)" -B "$PWD/local-bridge/tests/visual_target.py" --game
+```
+
+Sin instancia, ejecuta `luchtar jobs run`. Consulta `luchtar jobs evidence ID --stream stdout` y exige relojes 0, 3 y 4, salida correcta y limpieza confirmada. Registra `frames/02.png` dos veces y recupera el mismo artefacto por páginas. Prueba un plan inválido, un directorio ocupado y un productor que sale sin enviar imagen. Conserva por separado la evidencia del teléfono y del emulador.
+
 Pruebas automatizadas en el entorno de la UI · `python -B -m unittest discover -s tests -p 'test_local_jobs.py'`, `test_terminal_agents.py` y `test_structure.py`. En el entorno del Bridge comprueba `local-bridge/tests/test_terminal_jobs.py` y `local-bridge/tests/test_authenticated.py`. Registra por separado cada comprobación física pendiente.
 
 ### Delegación de lectura desde ChatGPT

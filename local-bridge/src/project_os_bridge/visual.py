@@ -23,13 +23,19 @@ MODES = ("normal", "slow", "paused")
 
 
 @contextmanager
-def attach_visual(jobs, ident, options):
+def producer_channel(**options):
     # Only the explicit producer inherits a descriptor. There is no listening
     # socket, pathname or reusable bearer capability in the Job's output.
     bridge, producer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with bridge, producer:
         bridge.settimeout(6)
-        jobs.visual_channels[ident] = VisualChannel(bridge, **options)
+        yield VisualChannel(bridge, **options), producer
+
+
+@contextmanager
+def attach_visual(jobs, ident, options):
+    with producer_channel(**options) as (channel, producer):
+        jobs.visual_channels[ident] = channel
         try:
             yield producer
         finally:
@@ -114,6 +120,11 @@ class FrameStream:
                 self._after = time.monotonic_ns()
 
 
+def validate_playback(action, ticks, gesture):
+    if action != "step" and (gesture is not None or ticks != 1):
+        raise ValueError("VISUAL_INVALID_PLAYBACK")
+
+
 class VisualChannel:
     def __init__(self, connection, binding, ttl_ms):
         self.connection = connection
@@ -134,8 +145,7 @@ class VisualChannel:
         if playback is not None:
             if not self.has_clock:
                 raise ValueError("VISUAL_PLAYBACK_UNAVAILABLE")
-            if playback["action"] != "step" and (gesture is not None or playback["ticks"] != 1):
-                raise ValueError("VISUAL_INVALID_PLAYBACK")
+            validate_playback(playback["action"], playback["ticks"], gesture)
 
     def exchange(self, binding, gesture, samples, authorize, *, playback=None, interval_ms=None):
         if binding != self.binding:

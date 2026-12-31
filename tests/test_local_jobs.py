@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -73,6 +74,108 @@ class LocalJobs(unittest.TestCase):
         self.assertEqual(page["page"]["bytes_base64"], "c2Ft")
         self.assertFalse(page["verified"])
         self.assertFalse(self.root.exists())
+
+    def test_standalone_child_reuses_the_pinned_loader(self):
+        provider = selector.load_tool("provider_setup")
+        package = self.home / "local-bridge/src/project_os_bridge"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (package / "parent.py").write_text(
+            "import json\nprint(json.dumps(__loader__.module_command('project_os_bridge.child')))\n")
+        child = package / "child.py"
+        child.write_text("print('reviewed')\n")
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], text=True).strip()
+
+        git("init", "-q")
+        git("add", "local-bridge")
+        git("-c", "user.name=Demo", "-c", "user.email=demo@example.invalid", "commit", "-qm", "fixture")
+        revision = git("rev-parse", "HEAD")
+        git("update-ref", "refs/project-os/installed-v1", revision)
+        parent = provider.local_source_command(self.home, revision, "project_os_bridge.parent", sys.executable)
+        command = json.loads(subprocess.check_output(parent))
+        child.write_text("print('unreviewed')\n")
+        self.assertEqual(subprocess.check_output(command), b"reviewed\n")
+        git("update-ref", "-d", "refs/project-os/installed-v1")
+        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+    def test_visual_plan_round_trip_in_the_local_queue(self):
+        from project_os_bridge import visual_plan
+
+        source = Path(__file__).resolve().parents[1] / "local-bridge/src"
+        target = source.parent / "tests/visual_target.py"
+        # This test checkout has neither an installed wheel nor the managed Git ref.
+        def launch(module):
+            return [sys.executable, "-IB", "-c", f"import sys,runpy; sys.path.insert(0,{str(source)!r}); "
+                    f"runpy.run_module({module!r}, run_name='__main__')"]
+
+        producer = [sys.executable, "-IB", "-c", f"import sys,runpy; sys.path.insert(0,{str(source)!r}); "
+                    f"runpy.run_path({str(target)!r}, run_name='__main__')", "--game"]
+        args = ("submit", "--key", "vision", "--visual-plan", "frames", "--", *producer)
+        plan = b'[{"playback":{"action":"step","ticks":3}},{"gesture":{"start":{"x":10,"y":20}}}]'
+        with patch.object(visual_plan.__spec__.loader, "module_command", launch, create=True):
+            ident = self.call(*args, data=plan)["job_id"]
+            self.call("run")
+            self.assertTrue(self.call(*args, data=plan)["reused"])
+            self.call(*args, data=b"[]", error="REQUEST_KEY_CONFLICT")
+        result = self.call("evidence", ident, "--stream", "stdout")
+        self.assertEqual((result["state"], result["cleanup"]), ("SUCCEEDED", "confirmed"))
+        rows = [json.loads(line) for line in result["log"]["text"].splitlines()]
+        self.assertEqual([row["clock"]["tick"] for row in rows], [0, 3, 3])
+        for row in rows:
+            path = self.home / "frames" / row["name"]
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), row["sha256"])
+            self.assertNotIn("png_base64", row)
+        art = self.call("register-artifact", ident, "frames/02.png")
+        self.assertEqual(art["sha256"], rows[-1]["sha256"])
+        self.assertTrue(self.call("get-artifact", art["artifact_id"])["verified"])
+
+    def test_visual_plan_rejects_invalid_actions_before_starting(self):
+        args = ("submit", "--key", "vision", "--visual-plan")
+        for data in (b"{}", b"[{}," + b"{}," * 31 + b"{}]", b'[{"playback":{"action":"step","ticks":0}}]',
+                     b'[{"gesture":{"frame_id":"fake","start":{"x":0,"y":0}}}]',
+                     b'[{"gesture":{"start":{"x":1001,"y":10}}}]', b'[{"gesture":{"start":{"x":true,"y":1}}}]'):
+            self.call(*args, "frames", "--", "false", data=data, error="INVALID_VISUAL_PLAN")
+        self.call(*args, "../frames", "--", "false", data=b"[]", error="INVALID_VISUAL_DIRECTORY")
+        self.call(*args, "frames", "--", "false", data=b'[{"playback":{"action":"resume","ticks":2}}]',
+                  error="VISUAL_INVALID_PLAYBACK")
+        self.assertEqual(self.call("list")["jobs"], [])
+
+    def test_lost_visual_feedback_keeps_the_first_frame_without_replaying_the_gesture(self):
+        from project_os_bridge import visual_plan
+
+        source = Path(__file__).resolve().parents[1] / "local-bridge"
+        producer = f"""
+import sys
+from pathlib import Path
+sys.path[:0] = [{str(source / 'src')!r}, {str(source / 'tests')!r}]
+from visual_target import Target, serve_visual
+effect = Path("effect")
+def apply(gesture):
+    with effect.open("a") as output:
+        output.write("tap")
+serve_visual(Target().capture, apply, lambda: not effect.exists())
+"""
+        steps = visual_plan.parse_plan("frames", b'[{"gesture":{"start":{"x":10,"y":20}}}]')
+        with self.assertRaisesRegex(ValueError, "VISUAL_UNCONFIRMED"), redirect_stdout(io.StringIO()):
+            visual_plan.run("frames", [sys.executable, "-IB", "-c", producer], steps)
+        self.assertEqual((self.home / "effect").read_text(), "tap")
+        self.assertEqual([p.name for p in (self.home / "frames").iterdir()], ["00.png"])
+
+    def test_visual_failure_preserves_existing_output_and_never_retries(self):
+        from project_os_bridge import visual_plan
+
+        dest = self.home / "frames"
+        dest.symlink_to(self.home)
+        producer = [sys.executable, "-c", "open('started', 'a').write('1')"]
+        with self.assertRaises(FileExistsError):
+            visual_plan.run("frames", producer, [])
+        self.assertFalse((self.home / "started").exists())
+        with self.assertRaisesRegex(ValueError, "VISUAL_UNCONFIRMED"):
+            visual_plan.run("another", producer, [])
+        self.assertEqual((self.home / "started").read_text(), "1")
 
     def test_resume_artifact_from_private_listing_after_restart(self):
         ident = self.call("submit", "--key", "bundle", "--", "/bin/true")["job_id"]

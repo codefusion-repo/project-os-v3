@@ -6549,6 +6549,10 @@ if git("show-ref", "--verify", "--hash", "refs/project-os/installed-v1").strip()
     raise SystemExit(2)
 prefix = "local-bridge/src/"
 class Loader(importlib.machinery.SourceFileLoader):
+    def module_command(self, name):
+        loader = sys.orig_argv[sys.orig_argv.index("-c") + 1]
+        return [sys.executable, "-I", "-B", "-c", loader, str(root), revision, name]
+
     def get_code(self, fullname):
         relative = Path(self.path).relative_to(root).as_posix()
         return self.source_to_code(git("show", revision + ":" + relative), self.path)

@@ -58,19 +58,19 @@ Cada fila describe el resultado comprobable y su fuente. La apertura usa la [TUI
 | Consultar `integrations` y diagnósticos | Real | Sim | Real | Real | `operational_diagnostics`. El ensayo de CLI usó un inventario sintético. El acceso a cuentas se verifica por separado |
 | Contexto de issues y desarrollo con `github` y Git | Ruta | Ruta | Ruta | Real | `github_context`. Validar también PR, CI y permisos de publicación |
 | Encargo delegado con `delegate` | Real | Sim | Real | Real | `submit_terminal_job`. Edición local mediante `edit`, comprobando la base y el permiso |
-| Comprobaciones posteriores con `--check` | Real | Sim | Real | Real | Pasaron `git-diff`, `python-tests`, `npm-test` y `npm-build`. El encargo de GitHub usó un doble. Probar Flutter desde el Bridge no acredita `flutter-test` desde cada CLI |
+| Comprobaciones posteriores con `--check` | Real | Sim | Real | Real | Pasaron `git-diff`, `python-tests`, `npm-test` y `npm-build`. También pasó `flutter-test` con Flame en los tres encargos de ensayo. La consulta `github-read` del proyecto sintético usó un doble |
 | Admitir y ejecutar en `jobs` | Ruta | Ruta | Ruta | Real | `submit_terminal_job`. La vía local usa argv y ejecución en primer plano sin instancia |
 | Consultar cola y evidencias | Ruta | Ruta | Ruta | Real | `list_jobs`, `get_job_status`, `get_job_evidence` |
 | Cancelar y recuperar | Ruta | Ruta | Ruta | Parcial | `cancel_job`, `reconcile_job`. Reinicio del motor en una cola de ensayo, sin interrumpir el servicio operativo |
-| Artefactos con tamaño y huella | Parcial | Sim | Parcial | Real | `register_artifact`, `get_artifact`. El operador recuperó por ID la página de cada encargo delegado. El listado local se prueba con la misma cola |
-| QA Android con `ADB`, capturas y simulación | Parcial | Parcial | Parcial | Real | `visual_exchange` con un productor cooperativo y grabación asistida en teléfono. Falta canal visual equivalente en terminal |
+| Artefactos con tamaño y huella | Parcial | Sim | Parcial | Real | `register_artifact`, `get_artifact`. El operador recuperó la página y el PNG de cada ensayo por ID. El registro, listado y lectura local se comprobaron desde el controlador de prueba |
+| QA Android con `ADB`, capturas y simulación | Parcial | Sim | Parcial | Real | Plan local para productores cooperativos y `visual_exchange` interactivo en ChatGPT. La observación y grabación de apps instaladas requieren el canal Android autorizado |
 | Entorno, versiones y servicio | Parcial | Parcial | Parcial | Ruta | `health`. El transporte y los túneles son específicos de ChatGPT |
 | Actualización y recuperación local desde la TUI | Ruta | Ruta | Ruta | Ruta | `maintenance_update`, `maintenance_status`, `maintenance_rollback`. Validar en una instalación de prueba |
 | Cuentas en `aws`, `oci`, `gcloud`, `infisical` | Ruta | Parcial | Parcial | Ruta | `AWS CLI v2`, `OCI CLI`, `Google Cloud CLI`, `Infisical`. Verificar el recurso y las denegaciones |
 | Publicación con `vercel`, `netlify`, `cloudflare`, `firebase` | Ruta | Parcial | Parcial | Ruta | `Vercel`, `Netlify`, `Cloudflare`, `Firebase`. Verificar destino y reversión |
 | Datos y errores con `supabase`, `sentry` | Ruta | Parcial | Parcial | Ruta | `Supabase`, `Sentry`. Verificar sesión y alcance de los cambios |
 | Entregas con `drive`, `resend`, `play` | Ruta | Parcial | Parcial | Ruta | `Google Drive`, `Resend`, `Google Play`. Comprobar el efecto antes de reintentar |
-| SDK, builds y pruebas de aplicaciones | Parcial | Sim | Parcial | Real | Node en los cuatro recorridos. Expo, React Native, Flutter, Flame, Unity y Android con Java y Gradle desde el Bridge |
+| SDK, builds y pruebas de aplicaciones | Real | Sim | Real | Real | Fuentes de ensayo de Node, Expo y React Native, Flutter y Flame, Unity y Android con Java y Gradle. Cada CLI editó las fuentes. El operador verificó y compiló cada entrega por separado |
 
 La [aceptación por superficie](../local-bridge/WSL-VALIDATION.md#aceptación-de-paridad) requiere éxito, denegación y recuperación. Al cambiar la CLI o el catálogo MCP, actualizar esta tabla y la evidencia del [seguimiento principal](https://github.com/codefusion-repo/project-os-v3/issues/326).
 
@@ -88,7 +88,7 @@ La [aceptación por superficie](../local-bridge/WSL-VALIDATION.md#aceptación-de
 
 | Operación | Uso |
 |---|---|
-| `submit` | `--key CLAVE [--agent AGENTE] [--cwd RUTA_ABSOLUTA] [--create-cwd] [--label TEXTO] [--stdin] -- PROGRAMA ARGUMENTOS`. La carpeta predeterminada es la actual. `--create-cwd` reserva la ruta y crea solo la última carpeta al despachar. stdin admite hasta 16 KiB UTF-8. No hay expansión de shell implícita |
+| `submit` | `--key CLAVE [--agent AGENTE] [--cwd RUTA_ABSOLUTA] [--create-cwd] [--label TEXTO] [--stdin o --visual-plan CARPETA] -- PROGRAMA ARGUMENTOS`. La carpeta predeterminada es la actual. `--create-cwd` reserva la ruta y crea solo la última carpeta al despachar. stdin admite hasta 16 KiB UTF-8. No hay expansión de shell implícita |
 | `run` | Sin instancia, procesa en primer plano los Jobs en cola hasta que no pueda tomar más. Consulta `pending` y el estado de cada ID |
 | `list` | `[--state ESTADO] [--label TEXTO] [--agent AGENTE] [--origin ORIGEN] [--cursor N] [--limit N]`. Usa el cursor de la respuesta para continuar |
 | `status` | `ID [--wait SEGUNDOS]` de 0 a 30. Si vence el plazo, consulta el mismo ID |
@@ -103,7 +103,17 @@ Los filtros aceptan `codex`, `claude` o `agy` y origen `local` o `chatgpt`. La T
 
 Sin instancia se usa la base privada del operador local. El proceso de primer plano puede atender varias reservas. Termina o cancela lo pendiente antes del alta del Bridge. Su instalación conserva la base local anterior, sin importar esos Jobs en la nueva instancia. Con instancia configurada se consulta la cola de su propietario. La admisión exige el servicio disponible y el acceso habilitado. El cliente no inicia otro worker ni reactiva una instancia detenida. Un Job de terminal no puede invocar esta interfaz recursivamente. Un envío local no recibe el vínculo privado de una conversación.
 
-Conserva el ID si vence la espera. `REQUEST_KEY_CONFLICT` indica una entrada diferente con la misma clave. Ante `WORKER_UNAVAILABLE` o `MAINTENANCE_BUSY_OR_UNCONFIRMED`, revisa el servicio y el monitor antes de reintentar. `INTERRUPTED` exige comprobar los efectos externos. La recuperación no vuelve a ejecutar el proceso interrumpido. Una limpieza sin confirmar conserva la reserva. Los Jobs de terminal comparten los límites, la exclusión por checkout y la protección del canal Android. El control visual se valida por separado en #335.
+Conserva el ID si vence la espera. `REQUEST_KEY_CONFLICT` indica una entrada diferente con la misma clave. Ante `WORKER_UNAVAILABLE` o `MAINTENANCE_BUSY_OR_UNCONFIRMED`, revisa el servicio y el monitor antes de reintentar. `INTERRUPTED` exige comprobar los efectos externos. La recuperación no vuelve a ejecutar el proceso interrumpido. Una limpieza sin confirmar conserva la reserva. Los Jobs de terminal comparten los límites, la exclusión por checkout y la protección del canal Android. Consulta el [plan visual de terminal](#plan-visual-de-terminal).
+
+### Plan visual de terminal
+
+Para probar un programa que implemente `serve_visual`, ejecuta `luchtar jobs submit --key CLAVE --visual-plan CARPETA -- PROGRAMA ARGUMENTOS`. Elige un productor de confianza. Se ejecuta con los permisos ordinarios del Job, sin acceso al canal Android ni a otros Jobs. El modo local usa la misma cola, validación de coordenadas y reloj que la ruta interactiva de ChatGPT. En terminal se ejecuta una secuencia acotada. Para reaccionar entre gestos usa `visual_exchange` desde ChatGPT.
+
+- Envía por stdin una lista JSON de hasta 32 pasos y 16 KiB. El plan sustituye a `--stdin`. La captura inicial es automática. Una lista vacía solo observa. Un paso vacío solicita otra muestra.
+- En `gesture`, indica `start` con coordenadas enteras `x` e `y` de 0 a 1000 desde la esquina superior izquierda. Agrega `end` para deslizar. El canal consume el ID del fotograma anterior una vez y exige una antigüedad inferior a cinco segundos.
+- En un productor con reloj, `playback.action` acepta `pause`, `resume`, `slow` o `step`. Solo `step` admite entre 1 y 60 ticks y puede combinarse con un gesto.
+- Usa el nombre de una carpeta nueva bajo el directorio de trabajo del Job. La salida estándar enumera los archivos `00.png`, `01.png` y siguientes, sus tamaños, SHA-256 y el reloj cuando exista. La salida del productor se descarta. Conserva las imágenes en privado y registra solo las que necesites.
+- Si un paso falla, las imágenes anteriores pueden seguir disponibles. Revisa el estado, la limpieza y los efectos antes de enviar otro plan. Reutilizar la clave y la misma entrada recupera el Job. Cambiar la entrada con esa clave produce `REQUEST_KEY_CONFLICT`.
 
 ### Guías compartidas entre Browser Chat y los agentes de terminal
 
