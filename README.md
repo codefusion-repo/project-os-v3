@@ -118,6 +118,8 @@ Al resolver cambios oficiales, el editor compara cada versión con su propio his
 
 Compara el borrador con lo guardado o con el original. **Revisar y guardar** muestra las diferencias y pide confirmación. Para deshacer un guardado, elige **Recuperar la versión anterior** y revisa el resultado. **Restaurar todo** prepara la versión oficial y descarta las adiciones cuando confirmes el guardado.
 
+Si cambia el original y el editor no puede interpretar el nuevo Markdown, elige **Preparar la versión oficial → Revisar y guardar**. Compara el texto y confirma para volver al original verificado. El historial conserva la edición privada. Podrás leer el original aunque su estructura impida editarlo por secciones.
+
 La edición es privada de tu usuario de Ubuntu. Se comparte con los agentes que consultan la metodología en esa instalación. Evita secretos. Los Jobs que ya entraron en la cola conservan su edición. Si cambia el original, abre **Project OS** para comparar, resolver las diferencias y guardar de nuevo.
 
 Al actualizar una instalación anterior, renueva la [entrada de Browser Chat](adapters/browser-chat.md) conservando tu referencia privada. En proyectos que ya tienen `AGENTS.md`, actualiza solo la [entrada de terminal](adapters/terminal-agent.md) y conserva sus notas. GitHub solo permite recuperar el original oficial.

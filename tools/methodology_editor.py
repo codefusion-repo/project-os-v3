@@ -1,4 +1,5 @@
 """Edit Markdown locally. Keep original slots even when adjacent blocks are removed."""
+from collections import Counter
 from copy import deepcopy
 from difflib import SequenceMatcher, unified_diff
 from itertools import zip_longest
@@ -33,9 +34,11 @@ def split(text):
         nested = len(indents) > 1
         body = body[indents[-1]:]
         item = ITEM.match(body)
-        if item:
-            indents.append(indents[-1] + item.end())
-            body = body[item.end():]
+        marker = item
+        while marker:
+            indents.append(indents[-1] + marker.end())
+            body = body[marker.end():]
+            marker = ITEM.match(body)
         if not nested and not item and HEADING.match(body):
             sections.append([line, []])
         elif not line.strip() and not blocks:
@@ -78,6 +81,35 @@ def slot_keys(values, previous, column, key):
     return slots
 
 
+def align_converged(before, after, key, left, right):
+    """If just one side changed to the other's exact text, reuse its unambiguous slot."""
+    old = [key(value) for value in before]
+    new = [key(value) for value in after]
+    old_counts = Counter(old)
+    new_counts = Counter(new)
+    positions = {text: i for i, text in enumerate(new) if new_counts[text] == 1}
+    known_left, known_right = set(left), set(right)
+    for i, text in enumerate(old):
+        if old_counts[text] != 1 or text not in positions:
+            continue
+        j = positions[text]
+        if left[i][0] is None and right[j] not in known_left:
+            left[i] = right[j]
+        elif right[j][0] is None and left[i] not in known_right:
+            right[j] = left[i]
+
+
+def keep_boundaries(items, parsed):
+    """Keep independent menu entries when the same body parses as fewer blocks."""
+    visible = [text for _, text in items if text is not None]
+    if len(visible) <= len(parsed):
+        return parsed
+    # render inserts a line break between entries without a final newline.
+    parts = [text if text.endswith(("\r", "\n")) else text + "\n" for text in visible[:-1]]
+    parts.append(visible[-1])
+    return visible if "".join(parts) == "".join(parsed) else parsed
+
+
 def reconcile(before, after, previous, key=str):
     if previous is None:
         for left, right in pairs(before, after, key):
@@ -86,6 +118,7 @@ def reconcile(before, after, previous, key=str):
 
     left = slot_keys(before, previous, 0, key)
     right = slot_keys(after, previous, 1, key)
+    align_converged(before, after, key, left, right)
     for tag, i, j, k, end in SequenceMatcher(None, left, right).get_opcodes():
         if tag == "equal":
             for index in range(i, j):
@@ -95,8 +128,8 @@ def reconcile(before, after, previous, key=str):
             # Never infer a replacement from position when merging two editions.
             for value in before[i:j]:
                 yield value, None, None
-            for value in after[k:end]:
-                yield None, value, None
+            for index in range(k, end):
+                yield None, after[index], right[index][0]
 
 
 def compare(original, edited, previous=()):
@@ -109,6 +142,7 @@ def compare(original, edited, previous=()):
         prior = () if headings else None
         if slot is not None:
             prior = previous[slot][1]
+            after = keep_boundaries(prior, after)
         items = [[old, new] for old, new, _ in reconcile(before, after, prior)]
         result.append([[a, b], items])
     return result
@@ -216,6 +250,7 @@ def edit_section(ui, store, sections, index):
         sections.append([[None, heading], [[None, b] for b in blocks]])
     else:
         (old, _), items = sections[index]
+        blocks = keep_boundaries(items, blocks)
         sections[index] = [[old, heading], list(update_blocks(items, blocks))]
 
 
@@ -249,6 +284,11 @@ def section_step(ui, store, sections, index):
     return True
 
 
+def validate_draft(store, text):
+    store.validate(text)
+    split(text)
+
+
 def edit_draft(ui, store, sections, choice):
     """Commit one valid menu action at a time, including document-wide validation."""
     while True:
@@ -259,7 +299,9 @@ def edit_draft(ui, store, sections, choice):
                 again = False
             else:
                 again = section_step(ui, store, proposed, choice)
-            store.validate(store.render(proposed))
+            if proposed == sections and not again:
+                return sections
+            validate_draft(store, store.render(proposed))
         except ValueError as exc:
             ui.show(TITLE, [str(exc), "Se conserva el borrador anterior."])
             if choice == "add":
@@ -310,16 +352,24 @@ def edit(ui, store, verified):
         value = resolve(ui, store, record, original)
         if value is None:
             return
-        store.validate(value)
-        sections = compare(original, value, record["sections"])
+        # None stages the verified original without parsing it, even for preview and save.
+        sections = None
+        if value != original:
+            store.validate(value)
+            sections = compare(original, value, record["sections"])
     else:
         sections = record["sections"] if record else compare(original, original)
     while True:
-        text = store.render(sections)
+        text = original if sections is None else store.render(sections)
         dirty = conflict or text != saved
-        options = [(i, section_label(section)) for i, section in enumerate(sections)]
-        options.extend([("add", "Agregar sección"), ("current", "Comparar con la versión guardada"),
-                        ("official", "Comparar con el original instalado"), ("reset", "Restaurar todo")])
+        options = []
+        if sections is not None:
+            options.extend((i, section_label(section)) for i, section in enumerate(sections))
+            options.append(("add", "Agregar sección"))
+        options.extend([("current", "Comparar con la versión guardada"),
+                        ("official", "Comparar con el original instalado")])
+        if sections is not None:
+            options.append(("reset", "Restaurar todo"))
         if latest:
             options.append(("previous", "Recuperar la versión anterior"))
         if dirty:
@@ -339,16 +389,22 @@ def edit(ui, store, verified):
             value = store.render(previous) if previous is not None else original
             preview(ui, text, value, "Borrador")
             if ui.confirm("Usar la versión anterior como borrador"):
-                if previous is not None and store.render(previous, 0) == original:
+                if value == original:
+                    sections = None
+                elif previous is not None and store.render(previous, 0) == original:
                     sections = previous
                 else:
                     sections = compare(original, value, previous or ())
         elif choice == "reset":
             if ui.confirm("Restaurar todas las secciones", ["Se descartarán también las adiciones locales."]):
-                sections = compare(original, original)
+                sections = None
         elif choice == "save":
-            store.validate(text)
-            split(text)
+            if sections is not None:
+                try:
+                    validate_draft(store, text)
+                except ValueError as exc:
+                    ui.show(TITLE, [str(exc), "Revisa el borrador antes de guardar."])
+                    continue
             preview(ui, saved, text, "Guardada")
             if conflict:
                 preview(ui, original, text, "Original")

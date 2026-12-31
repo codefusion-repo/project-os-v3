@@ -243,6 +243,99 @@ class LocalMethodology(unittest.TestCase):
         self.operate(["reset", "save"], approvals=[True, True])
         self.assertEqual(self.read(), self.original)
 
+    def test_official_recovery_needs_no_parser_and_keeps_history(self):
+        token = self.save(SOURCE.replace("- B", "- Personal"))
+        self.original += "\n## Nueva\n\n- - ~~~sh\n    echo hola\n    ~~~\n"
+        self.revision = "b" * 40
+        with (patch.object(self.admin, "load_tool", side_effect=lambda name, **kw:
+                           editor if name == "methodology_editor" else store),
+              patch.object(editor, "split", side_effect=AssertionError("unexpected parsing"))):
+            self.operate(["reset", "save", "back"], approvals=[False, True])
+            self.assertEqual(store.current(), token)
+            self.operate(["reset", "save"])
+        self.assertEqual(store.effective(self.original), (self.original, None))
+        self.assertEqual(store.edition(store.current())["parent"], token)
+        self.assertIn("Personal", store.effective(SOURCE, token=token)[0])
+        self.assertTrue(any("Nueva" in str(call) for call in self.ui.show.call_args_list))
+
+    def test_compact_nested_list_fence_keeps_examples_together(self):
+        example = "- - ~~~sh\n    ## literal\n    echo hola\n    ~~~\n"
+        self.assertEqual(editor.split(example + "- Otra\n")[0][1], [example, "- Otra\n"])
+
+    def test_independent_paragraphs_survive_rename_and_merge(self):
+        self.operate(["add", 3, "add", "back", "save"], ["## Personal\n\nPrimera", "Segunda"])
+        text = self.read()
+        self.operate([3, "edit", "back", "save"], ["## Nueva\n\nPrimera\nSegunda\n\n"])
+        self.assertEqual(self.read(), text.replace("Personal", "Nueva"))
+        self.assertEqual(len(store.edition(store.current())["sections"][3][1]), 2)
+        self.resolve_change("Ejemplo", "Nuevo ejemplo")
+        self.operate([3, 0, "delete", "back", "save"])
+        self.assertEqual(self.read(), self.original + "## Nueva\n\nSegunda\n\n")
+
+    def test_independent_additions_survive_an_unrelated_update(self):
+        self.operate(["add", 3, "add", "back", "save"], ["## Personal\n\n- Primera", "  - Segunda"])
+        self.resolve_change("Ejemplo", "Otra versión")
+        self.operate([3, 0, "delete", "back", "save"])
+        self.assertTrue(self.read().endswith("## Personal\n\n  - Segunda\n\n"))
+
+    def test_official_adoption_of_local_title_and_rule_creates_no_duplicates(self):
+        local = "## Acuerdo\n\n- A\n  - anidada\n- Local\n\n"
+        self.operate([1, "edit", "back", 2, 0, "edit", "back", "save"], [local, "Privada"])
+        merged = self.read()
+        self.original = SOURCE.replace("## Uno", "## Acuerdo").replace("- B", "- Local")
+        self.operate(["merge", "save"], [merged])
+        sections = store.edition(store.current())["sections"]
+        self.assertEqual(len(sections), 3)
+        self.assertEqual(editor.section_label(sections[1]), "Original · Acuerdo")
+        self.assertEqual(self.read(), merged)
+
+    def test_converged_instruction_keeps_other_local_edits(self):
+        self.operate([1, 0, "edit", 1, "edit", "back", "save"], ["- Temporal", "- Conservar"])
+        self.original = SOURCE.replace("Ejemplo", "Nuevo ejemplo")
+        merged = self.original.replace("- B", "- Conservar")
+        self.operate(["merge", "save"], [merged])
+        items = store.edition(store.current())["sections"][1][1]
+        self.assertEqual(items, [["- A\n  - anidada\n"] * 2, ["- B\n\n", "- Conservar\n\n"]])
+        self.assertEqual(self.read(), merged)
+
+    def test_structural_failure_keeps_last_valid_draft(self):
+        self.operate([1, 0, "edit", "add", "back", "save"],
+                     ["- Válida", "  ~~~sh\n  echo hola\n~~~"])
+        self.assertEqual(self.read(), SOURCE.replace("- A\n  - anidada", "- Válida"))
+        self.assertIn("bloque de código", str(self.ui.show.call_args_list))
+
+    def test_reset_rechecks_base_and_writer_before_publication(self):
+        token = self.save(SOURCE.replace("- B", "- Local"))
+        with self.assertRaisesRegex(ValueError, "BASE_CHANGED"):
+            store.save(None, token, REVISION, SOURCE, lambda: ("c" * 40, SOURCE))
+        self.assertEqual(store.current(), token)
+        winner = self.save(SOURCE.replace("- B", "- Otra edición"), token)
+        with self.assertRaisesRegex(ValueError, "CONCURRENT_EDIT"):
+            store.save(None, token, REVISION, SOURCE, self.verified)
+        self.assertEqual(store.current(), winner)
+        self.assertIn("Otra edición", self.read())
+
+    def test_final_validation_failure_keeps_editor_and_draft_open(self):
+        ui = Mock()
+        ui.menu.side_effect = [1, 1, "edit", "back", "save", "save"]
+        ui.markdown.return_value = "- Válida"
+        ui.confirm.return_value = True
+        validate = editor.validate_draft
+        calls = 0
+
+        def fail_once(storage, text):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ValueError("Error de ensayo")
+            validate(storage, text)
+
+        with patch.object(editor, "validate_draft", side_effect=fail_once):
+            editor.edit(ui, store, self.verified)
+        self.assertEqual(self.read(), SOURCE.replace("- B", "- Válida"))
+        self.assertIn("Error de ensayo", str(ui.show.call_args_list))
+        ui.confirm.assert_called_once()
+
     def test_concurrent_update_write_failure_and_tamper(self):
         token = self.save("Edición\n")
         data = editor.compare(SOURCE, "Otra\n")

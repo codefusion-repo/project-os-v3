@@ -211,6 +211,19 @@ class MethodologyTests(unittest.TestCase):
         compare(home, kit, sha, updated)
         compare(*other, initial)
         self.assertEqual((kit / "PROJECT_OS.md").read_text(), updated)
+
+        run_editor([1, 0, "edit", "back", "save"], ["- Private"])
+        with patch.dict(os.environ, HOME=str(home)):
+            token = methodology_store.current()
+        unsupported = updated + "\n## Example\n\n~~~sh\n"
+        sha = publish(kit, unsupported)
+        compare(home, kit, sha, None)
+        run_editor(["reset", "save"], [])
+        compare(home, kit, sha, unsupported)
+        with patch.dict(os.environ, HOME=str(home)):
+            self.assertEqual(methodology_store.effective(updated, token=token)[0],
+                             updated.replace("First", "Private"))
+        compare(*other, initial)
         self.assertFalse((other[0] / ".luchtar-methodology").exists())
 
     def test_selector_uses_restored_receipt_after_checkout_moves(self):

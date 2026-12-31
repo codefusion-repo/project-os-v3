@@ -125,12 +125,16 @@ def publish(path, data):
 
 
 def save(sections, expected, revision, original, verify):
-    text = render(sections)
-    validate(text)
-    if render(sections, 0) != original:
-        raise ValueError("METHODOLOGY_BASE_CHANGED")
+    # A reset has no local Markdown. The verified original may be outside the editor's grammar.
+    if sections is not None:
+        text = render(sections)
+        validate(text)
+        if render(sections, 0) != original:
+            raise ValueError("METHODOLOGY_BASE_CHANGED")
+        if text == original:
+            sections = None
     payload = json.dumps({"revision": revision, "parent": expected,
-                          "sections": None if text == original else sections},
+                          "sections": sections},
                          ensure_ascii=False, separators=(",", ":")).encode()
     if len(payload) > LIMIT * 12:
         raise ValueError("METHODOLOGY_LIMIT")
