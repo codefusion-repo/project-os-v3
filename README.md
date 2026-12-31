@@ -112,6 +112,8 @@ Comprueba que la carpeta coincida con la que elegiste. Cuando trabajes desde Cha
 
 En el menú principal, elige **Project OS → la sección → la instrucción**. Puedes editar una sección completa, agregar instrucciones o recuperar elementos eliminados. El editor conserva el orden y muestra qué cambió. Usa **Ctrl+S** para volver al borrador y **Ctrl+G** para cancelar la edición del texto. Pulsa **Av Pág** para pasar de un texto largo a sus opciones.
 
+Si una entrada es inválida, se conserva el último cambio válido del borrador. Si al editar varios elementos juntos resulta ambiguo qué texto sustituye a cada uno, verás eliminaciones y adiciones por separado. Al restaurar una instrucción, revisa también esas adiciones. Para mantener una correspondencia exacta, edita cada instrucción por separado.
+
 Compara el borrador con lo guardado o con el original. **Revisar y guardar** muestra las diferencias y pide confirmación. Para deshacer un guardado, elige **Recuperar la versión anterior** y revisa el resultado. **Restaurar todo** prepara la versión oficial y descarta las adiciones cuando confirmes el guardado.
 
 La edición es privada de tu usuario de Ubuntu. Se comparte con los agentes que consultan la metodología en esa instalación. Evita secretos. Los Jobs que ya entraron en la cola conservan su edición. Si cambia el original, abre **Project OS** para comparar, resolver las diferencias y guardar de nuevo.

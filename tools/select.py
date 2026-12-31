@@ -223,8 +223,12 @@ def methodology():
     return text
 
 
+INCOMPATIBLE_READER = "El Bridge restaurado no admite ediciones locales. Recupera una versión compatible del Bridge."
+
+
 def verified_methodology():
-    choose_sources()
+    if not choose_sources():
+        raise InputError(INCOMPATIBLE_READER)
     return SOURCE_VERSION, methodology()
 
 
@@ -243,11 +247,24 @@ def methodology_reader():
     return module
 
 
-def effective_methodology():
-    revision, original = verified_methodology()
+def read_methodology():
+    supports_editions = choose_sources()
+    original = methodology()
     store = methodology_reader()
     pin = os.environ.get(store.PIN) if "PROJECT_OS_JOB_EVIDENCE" in os.environ else None
     text, identity = store.effective(original, token=pin)
+    if identity and not supports_editions:
+        raise InputError(INCOMPATIBLE_READER)
+    return SOURCE_VERSION, original, text, identity
+
+
+def agent_methodology():
+    revision, _, _, identity = read_methodology()
+    return revision, identity
+
+
+def effective_methodology():
+    revision, original, text, identity = read_methodology()
     header = f"PROJECT_OS.md @ {revision}"
     if identity:
         raw = original.encode()
@@ -865,18 +882,22 @@ def installed_source(venv):
         'receipt = installed_receipt(); checkout(kit, CANONICAL); '
         'revision = commit(kit, receipt["sha"]); document(kit, CANONICAL, revision, "PROJECT_OS.md"); '
         'require_no_installation(Path(sys.executable)); '
-        'assert receipt == installed_receipt(); print(revision)'
+        'from project_os_bridge import methodology; '
+        'store = getattr(methodology, "methodology_store", None); '
+        'assert receipt == installed_receipt(); print(revision, int(callable(getattr(store, "effective", None))))'
     )
     try:
         result = subprocess.run([str(python), '-I', '-B', '-c', check, str(venv)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=30, check=True)
-        return project_local.commit(ROOT, result.stdout.decode('ascii').strip(), isolated=True)
-    except (OSError, UnicodeError, subprocess.SubprocessError, project_local.ProjectError):
+        revision, capability = result.stdout.decode('ascii').split()
+        return project_local.commit(ROOT, revision, isolated=True), capability == '1'
+    except (OSError, ValueError, subprocess.SubprocessError, project_local.ProjectError):
         raise InputError('No se pudo verificar la metodología del Bridge instalado. Consulta su receipt y la recuperación local.') from None
 
 
 def choose_sources(kit_base=None):
+    """Select the verified original and report whether its reader supports local editions."""
     global SOURCE_VERSION, SOURCE_DESCRIPTION
     SOURCE_VERSION = None
     SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
@@ -920,12 +941,12 @@ def choose_sources(kit_base=None):
     if (pending or any(os.path.lexists(path) for path in (bridge / '.venv',
             bridge / '.venv-install.rollback', Path.home() / '.project-os-bridge'))
             or any(bridge.glob('.venv-install.archive-*'))):
-        SOURCE_VERSION = installed_source(bridge / '.venv')
+        SOURCE_VERSION, supports_editions = installed_source(bridge / '.venv')
         if not project_local.integrated_base(ROOT, SOURCE_VERSION, project_local.INTEGRATED_REF):
             raise InputError('El receipt de Bridge no corresponde a una revisión integrada verificada.')
 
         SOURCE_DESCRIPTION = 'receipt Bridge y objetos Git verificados; local_reviewed_installation_git_objects'
-        return True
+        return supports_editions
     SOURCE_VERSION = revision
     SOURCE_DESCRIPTION = 'recibo de distribución y objetos Git verificados; local_reviewed_installation_git_objects'
     return True
@@ -1051,7 +1072,8 @@ def main(argv=None):
             return show_skills(provider, argv[1:])
         provider.activate_native_paths(ROOT)
         if argv[0] == "delegate":
-            return load_tool("terminal_agents").delegate(argv[1:], provider, project_local, ROOT, revision)
+            return load_tool("terminal_agents").delegate(
+                argv[1:], provider, project_local, ROOT, revision, agent_methodology)
         if argv[0] in ("drive", "resend"):
             module = "drive_delivery" if argv[0] == "drive" else "resend"
             return subprocess.call([*provider.local_source_command(

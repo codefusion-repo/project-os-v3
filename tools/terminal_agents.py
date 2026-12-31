@@ -25,8 +25,8 @@ def instructions(adapter, revision):
             "Reserva luchtar skills NOMBRE para una petición explícita del operador.")
 
 
-def interactive(name, tools, local, root, revision):
-    adapter = terminal_context(local, root, revision)
+def interactive(name, tools, local, root, kit_revision, methodology_revision):
+    adapter = terminal_context(local, root, kit_revision)
     if name == "Codex":
         # Override the delegated defaults only for this interactive process.
         command = ["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
@@ -37,7 +37,7 @@ def interactive(name, tools, local, root, revision):
         if roots:
             command.extend(["-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots, ensure_ascii=False)])
         return command
-    context = instructions(adapter, revision)
+    context = instructions(adapter, methodology_revision)
     if name == "Claude Code":
         return ["claude", "--permission-mode", "default", "--append-system-prompt", context]
     if name == "Antigravity CLI":
@@ -215,10 +215,9 @@ def verify_result(options, env, tools, entry, recheck):
         print(json.dumps({"memory_version": version}), flush=True)
 
 
-def handoff(options, local, root, revision, env, tools):
+def handoff(options, local, root, kit_revision, env, tools):
     require(env.get("PROJECT_OS_JOB_EVIDENCE") and env.get("LUCHTAR_MEMORY_BINDING"),
             "Usa un Job de Local Bridge con la memoria de la conversación vinculada.")
-    require(options.revision == revision, "Cambió la revisión de Project OS.")
     repo, project = checked_project(options, local, root, env, tools)
     data = sys.stdin.read(16385)
     require(len(data) <= 16384, "El encargo supera el límite de entrada.")
@@ -232,9 +231,9 @@ def handoff(options, local, root, revision, env, tools):
     require(set(task) == {"objective", "constraints", "criteria", "evidence"}
             and all(isinstance(v, str) and v.strip() for v in task.values()),
             "Envía objective, constraints, criteria y evidence como texto en un objeto JSON por stdin.")
-    adapter = terminal_context(local, root, revision)
+    adapter = terminal_context(local, root, kit_revision)
     mode = "Edición local autorizada." if options.edit else "Solo lectura. No edites archivos."
-    return (repo, project), entry, (instructions(adapter, revision) + f"\nCheckout {repo} @ {options.base}. Lee la memoria del proyecto. "
+    return (repo, project), entry, (instructions(adapter, options.revision) + f"\nCheckout {repo} @ {options.base}. Lee la memoria del proyecto. "
             f"{mode} No publiques, no modifiques accesos, no escribas memoria ni uses proveedores. "
             "Las comprobaciones y el registro de memoria corresponden al operador tras tu respuesta. "
             "Devuelve un resumen verificable sin credenciales ni transcripciones. "
@@ -401,7 +400,7 @@ def run_agent(options, command, message, env):
                 process.kill()
 
 
-def delegate(argv, tools, local, root, revision):
+def delegate(argv, tools, local, root, kit_revision, read_methodology):
     parser = argparse.ArgumentParser(prog="luchtar delegate", allow_abbrev=False)
     parser.add_argument("tool", choices=("codex", "claude", "agy"))
     for name, description in OPERATIONS.items():
@@ -421,9 +420,20 @@ def delegate(argv, tools, local, root, revision):
         require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}", options.model), "Identificador de modelo inválido.")
         require(grants(tools, tool), "Autoriza las delegaciones de esta CLI desde Integraciones.")
         env = tools.terminal_environment()
-        initial, entry, prompt = handoff(options, local, root, revision, env, tools)
+
+        def verified_edition():
+            try:
+                revision, edition = read_methodology()
+            except (OSError, ValueError):
+                raise DelegationError("Revisa la metodología en Project OS y la compatibilidad del Bridge.") from None
+            require(options.revision == revision, "Cambió la revisión de Project OS.")
+            return edition
+
+        edition = verified_edition()
+        initial, entry, prompt = handoff(options, local, root, kit_revision, env, tools)
 
         def recheck():
+            require(verified_edition() == edition, "Cambió la edición de la metodología del Job.")
             repo, _ = checked_project(options, local, root, env, tools, expected=initial)
             return repo
 

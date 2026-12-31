@@ -2654,6 +2654,7 @@ class OpenCodex(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.object(Path, "home", return_value=self.home))
         self.admin.project_candidates = Mock(return_value=({}, False))
+        self.admin.agent_methodology = Mock(return_value=("a" * 40, None))
         self.adapter = (self.admin.root / "adapters/terminal-agent.md").read_text()
         self.revision = self.enterContext(patch.object(self.admin.local, "managed_revision", return_value="a" * 40))
         self.document = self.enterContext(patch.object(self.admin.local, "git_document", return_value=self.adapter))

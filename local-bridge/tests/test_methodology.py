@@ -297,6 +297,20 @@ class MethodologyTests(unittest.TestCase):
                         self.assertIn(effective["effective_sha256"], header)
                         self.assertIn(token, header)
                         self.assertEqual(text, effective["content"])
+                if revision == self.base:
+                    # A restored pre-editor wheel exposes only the official reader.
+                    reader = package / "methodology.py"
+                    current_reader = reader.read_bytes()
+                    reader.write_text("from .current_reader import (CANONICAL, checkout, commit, document, "
+                                      "installed_receipt)\n")
+                    (package / "current_reader.py").write_bytes(current_reader)
+                    blocked = invoke("--methodology")
+                    self.assertNotEqual(blocked.returncode, 0)
+                    self.assertEqual(blocked.stdout, "")
+                    self.assertIn("Bridge", blocked.stderr)
+                    self.assertEqual(methodology_store.current(), token)
+                    reader.write_bytes(current_reader)
+                    self.assertEqual(invoke("--methodology").stdout, terminal.stdout)
                 draft[0][1][0][1] = original
                 methodology_store.save(draft, token, revision, original, verify)
                 self.assertEqual(invoke("--methodology").stdout, f"PROJECT_OS.md @ {revision}\n" + original)

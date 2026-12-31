@@ -95,6 +95,38 @@ class LocalMethodology(unittest.TestCase):
         self.operate([1, 3, "delete", "back", "save"])
         self.assertEqual(self.read(), SOURCE.replace("## Dos", "- Primera\n  - anidada\n## Dos"))
 
+    def test_merge_in_another_section_preserves_instruction_identity(self):
+        self.operate([1, 0, "delete", 1, "edit", "back", "save"], ["- Editada"])
+        self.original = SOURCE.replace("Ejemplo", "Nuevo ejemplo")
+        self.revision = "b" * 40
+        merged = self.original.replace("- A\n  - anidada\n", "").replace("- B", "- Editada")
+        self.operate(["merge", "save"], [merged])
+        self.operate([1, 0, "restore", "back", "save"])
+        self.assertEqual(self.read(), self.original.replace("- B", "- Editada"))
+        self.operate([1, 1, "restore", "back", "save"])
+        self.assertEqual(self.read(), self.original)
+
+    def test_combined_section_edit_never_assigns_a_replacement_to_the_wrong_neighbor(self):
+        self.operate([1, "edit", "back", "save"], ["## Uno\n\n- Editada\n\n"])
+        self.operate([1, 0, "restore", "back", "save"])
+        self.assertEqual(self.read(), SOURCE.replace("- B", "- Editada"))
+
+    def test_invalid_action_in_same_menu_preserves_last_valid_draft(self):
+        self.operate([1, 1, "edit", "add", "add", "back", "save"], ["- Válida", " ", "á" * 32768])
+        self.assertEqual(self.read(), SOURCE.replace("- B", "- Válida"))
+
+    def test_list_content_does_not_start_another_section(self):
+        for item in ("- Lista\n  ## Interior\n", "- ~~~sh\n  ## literal\n  ~~~\n",
+                     "1. Lista\n   ~~~\n   ## literal\n   ~~~\n", "- Lista\n  - ~~~\n    ## literal\n    ~~~\n"):
+            with self.subTest(item=item):
+                text = "## Lista\n" + item + "- Segunda\n## Otra\nFinal\n"
+                sections = editor.split(text)
+                self.assertEqual(len(sections), 3)
+                self.assertEqual(sections[1][1], [item, "- Segunda\n"])
+                self.assertEqual(store.render(editor.compare(text, text)), text)
+        with self.assertRaises(ValueError):
+            editor.split("- ~~~sh\n  ## sin cierre\n")
+
     def test_sections_and_undo_full_reset(self):
         self.operate(["add", 1, "delete", 2, "edit", "back", "save"],
                      ["## Nueva\n\nTexto\n", "## Otro\n\nEditada\n"])

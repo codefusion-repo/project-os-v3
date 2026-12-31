@@ -505,6 +505,7 @@ class Administration:
         self.local = selector.project_local
         self.memory_command = selector.memory_command
         self.verified_methodology = getattr(selector, "verified_methodology", None)
+        self.agent_methodology = getattr(selector, "agent_methodology", None)
         self.admin_command = getattr(selector, "admin_command", None)
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
@@ -652,7 +653,7 @@ class Administration:
                 "METHODOLOGY_LIMIT": "El documento supera el límite de 64 KiB.",
                 "METHODOLOGY_EMPTY": "El documento no puede quedar vacío.",
             }.get(str(exc), "No se confirmó la edición. Comprueba la instalación y la copia privada antes de reintentar.")
-            self.ui.show(title, [message])
+            self.ui.show(title, [message, "Si restauraste el Bridge, comprueba que admita ediciones locales."])
 
     def agent_folder(self, name):
         repos, _ = self.project_candidates()
@@ -700,9 +701,10 @@ class Administration:
         provider = tools.NATIVE[name]
         try:
             revision = self.local.managed_revision(self.root, clean=True)
-            command = self.agents.interactive(name, tools, self.local, self.root, revision)
+            methodology_revision, _ = self.agent_methodology()
+            command = self.agents.interactive(name, tools, self.local, self.root, revision, methodology_revision)
         except (OSError, ValueError):
-            self.ui.show("Abrir " + name, ["No se pudo verificar Terminal Agent. Revisa la instalación de Luchtar."])
+            self.ui.show("Abrir " + name, ["No se pudo verificar Terminal Agent. Revisa Project OS y la compatibilidad del Bridge."])
             return
         if not shutil.which(provider["tool"]) and not tools.prepare_native_tool(
                 name, provider, self.ui, run=tools.probe, launch=tools.execute, which=shutil.which):

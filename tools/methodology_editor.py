@@ -11,27 +11,41 @@ ITEM = re.compile(r"^(?:[-+*]|\d+[.)])[ \t]+")
 
 
 def split(text):
-    """Split only at top-level boundaries. Keep continuation lines and whitespace verbatim."""
+    """Track list indentation for parsing while preserving the exact input bytes."""
     sections = [["", []]]
     fence = None
+    indents = [0]
     previous_blank = False
     for line in text.splitlines(keepends=True):
         section = sections[-1]
         blocks = section[1]
         if fence:
             blocks[-1] += line
-            if fence.fullmatch(line.rstrip("\r\n")):
+            if fence.fullmatch(line.expandtabs(4).rstrip("\r\n")):
                 fence = None
-        elif HEADING.match(line):
+            previous_blank = False
+            continue
+
+        body = line.expandtabs(4)
+        if body.strip():
+            while not body.startswith(" " * indents[-1]):
+                indents.pop()
+        nested = len(indents) > 1
+        body = body[indents[-1]:]
+        item = ITEM.match(body)
+        if item:
+            indents.append(indents[-1] + item.end())
+            body = body[item.end():]
+        if not nested and not item and HEADING.match(body):
             sections.append([line, []])
         elif not line.strip() and not blocks:
             section[0] += line
         else:
-            opening = FENCE.match(line)
+            opening = FENCE.match(body)
             if opening:
                 marker = opening[1]
-                fence = re.compile(r" {0,3}" + marker[0] + "{%d,}" % len(marker) + r"[ \t]*")
-            if not blocks or ITEM.match(line) or (previous_blank and not line[0].isspace()):
+                fence = re.compile(" " * indents[-1] + r" {0,3}" + marker[0] + "{%d,}" % len(marker) + r"[ \t]*")
+            if not blocks or (not nested and item) or (previous_blank and not line[0].isspace()):
                 blocks.append(line)
             else:
                 blocks[-1] += line
@@ -43,16 +57,34 @@ def split(text):
 
 def pairs(before, after, key=str):
     matcher = SequenceMatcher(None, list(map(key, before)), list(map(key, after)))
-    for _, i, j, k, end in matcher.get_opcodes():
-        yield from zip_longest(before[i:j], after[k:end])
+    for tag, i, j, k, end in matcher.get_opcodes():
+        # Without a unique counterpart, restoring any original must keep all new text.
+        if tag == "replace" and (j - i > 1 or end - k > 1):
+            yield from ((value, None) for value in before[i:j])
+            yield from ((None, value) for value in after[k:end])
+        else:
+            yield from zip_longest(before[i:j], after[k:end])
 
 
-def compare(original, edited):
+def section_key(heading, blocks):
+    return (heading, "".join(blocks)) if heading is not None else None
+
+
+def compare(original, edited, previous=()):
+    # A merge in a different section must not reconstruct known slots from visible text.
+    known = {}
+    for headings, items in previous:
+        key = tuple(section_key(h, (pair[i] for pair in items if pair[i] is not None))
+                    for i, h in enumerate(headings))
+        known[key] = items if key not in known else None
     result = []
     for left, right in pairs(split(original), split(edited), lambda s: s[0].strip()):
         a, before = left or (None, [])
         b, after = right or (None, [])
-        result.append([[a, b], [list(pair) for pair in pairs(before, after)]])
+        items = known.get((section_key(a, before), section_key(b, after)))
+        if items is None:
+            items = [list(pair) for pair in pairs(before, after)]
+        result.append([[a, b], items])
     return result
 
 
@@ -157,34 +189,55 @@ def edit_section(ui, store, sections, index):
         sections[index] = [[old, heading], list(update_blocks(items, blocks))]
 
 
-def section_menu(ui, store, sections, index):
-    while True:
-        section = sections[index]
-        (old, new), blocks = section
-        options = []
-        if new is not None:
-            options.extend((i, status(a, b) + " · " + caption(b or a)) for i, (a, b) in enumerate(blocks))
-            options.extend([("add", "Agregar instrucción"), ("edit", "Editar sección completa")])
-            if index:
-                options.append(("delete", "Descartar sección propia" if old is None else "Eliminar sección"))
-        if old is not None and (old != new or any(a != b for a, b in blocks)):
-            options.append(("restore", "Restaurar sección oficial"))
-        choice = ui.menu(section_label(section), options + [("back", "Volver")])
-        if choice in (None, "back"):
-            return
-        if choice == "delete":
-            if old is None:
-                sections.pop(index)
-            else:
-                section[0][1] = None
-            return
-        if choice == "restore":
-            sections[index] = [[old, old], [[a, a] for a, _ in blocks if a is not None]]
-            return
-        if choice == "edit":
-            edit_section(ui, store, sections, index)
+def section_step(ui, store, sections, index):
+    section = sections[index]
+    (old, new), blocks = section
+    options = []
+    if new is not None:
+        options.extend((i, status(a, b) + " · " + caption(b or a)) for i, (a, b) in enumerate(blocks))
+        options.extend([("add", "Agregar instrucción"), ("edit", "Editar sección completa")])
+        if index:
+            options.append(("delete", "Descartar sección propia" if old is None else "Eliminar sección"))
+    if old is not None and (old != new or any(a != b for a, b in blocks)):
+        options.append(("restore", "Restaurar sección oficial"))
+    choice = ui.menu(section_label(section), options + [("back", "Volver")])
+    if choice in (None, "back"):
+        return
+    if choice == "delete":
+        if old is None:
+            sections.pop(index)
         else:
-            change_block(ui, blocks, choice)
+            section[0][1] = None
+        return
+    if choice == "restore":
+        sections[index] = [[old, old], [[a, a] for a, _ in blocks if a is not None]]
+        return
+    if choice == "edit":
+        edit_section(ui, store, sections, index)
+    else:
+        change_block(ui, blocks, choice)
+    return True
+
+
+def edit_draft(ui, store, sections, choice):
+    """Commit one valid menu action at a time, including document-wide validation."""
+    while True:
+        proposed = deepcopy(sections)
+        try:
+            if choice == "add":
+                edit_section(ui, store, proposed, choice)
+                again = False
+            else:
+                again = section_step(ui, store, proposed, choice)
+            store.validate(store.render(proposed))
+        except ValueError as exc:
+            ui.show(TITLE, [str(exc), "Se conserva el borrador anterior."])
+            if choice == "add":
+                return sections
+            continue
+        if not again:
+            return proposed
+        sections = proposed
 
 
 def diff(before, after, label):
@@ -228,7 +281,7 @@ def edit(ui, store, verified):
         if value is None:
             return
         store.validate(value)
-        sections = compare(original, value)
+        sections = compare(original, value, record["sections"])
     else:
         sections = record["sections"] if record else compare(original, original)
     while True:
@@ -259,7 +312,7 @@ def edit(ui, store, verified):
                 if previous is not None and store.render(previous, 0) == original:
                     sections = previous
                 else:
-                    sections = compare(original, value)
+                    sections = compare(original, value, previous or ())
         elif choice == "reset":
             if ui.confirm("Restaurar todas las secciones", ["Se descartarán también las adiciones locales."]):
                 sections = compare(original, original)
@@ -275,13 +328,4 @@ def edit(ui, store, verified):
                 ui.show(TITLE, ["Metodología guardada."])
                 return
         else:
-            proposed = deepcopy(sections)
-            try:
-                if choice == "add":
-                    edit_section(ui, store, proposed, choice)
-                else:
-                    section_menu(ui, store, proposed, choice)
-                store.validate(store.render(proposed))
-                sections = proposed
-            except ValueError as exc:
-                ui.show(TITLE, [str(exc), "Se conserva el borrador anterior."])
+            sections = edit_draft(ui, store, sections, choice)

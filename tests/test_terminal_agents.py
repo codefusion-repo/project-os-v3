@@ -25,6 +25,7 @@ class Agents(unittest.TestCase):
         self.admin = tui.Administration(selector, setup, ui=self.ui)
         self.admin.project_candidates = Mock(return_value=({}, False))
         self.agents = self.admin.agents
+        self.admin.agent_methodology = Mock(return_value=(REVISION, None))
         self.enterContext(patch.object(self.admin.local, "managed_revision", return_value=REVISION))
         self.document = self.enterContext(patch.object(self.admin.local, "git_document", return_value="Adapter"))
         self.enterContext(patch.object(tui.shutil, "which", return_value="/bin/test"))
@@ -209,7 +210,7 @@ class Agents(unittest.TestCase):
         local.git_document.return_value = "Adapter"
         return local
 
-    def invoke(self, tool="claude", model="claude-test", task=TASK, local=None, check=None, extra=()):
+    def invoke(self, tool="claude", model="claude-test", task=TASK, local=None, check=None, extra=(), kit=REVISION):
         args = [tool, "--revision", REVISION, "--base", BASE, "--model", model, "--effort", "medium"]
         args.extend(extra)
         if check:
@@ -217,7 +218,8 @@ class Agents(unittest.TestCase):
         self.out, self.err = io.StringIO(), io.StringIO()
         with patch("sys.stdin", io.StringIO(json.dumps(task))), contextlib.redirect_stdout(self.out), \
                 contextlib.redirect_stderr(self.err):
-            return self.agents.delegate(args, setup, local or self.checkout(), self.admin.root, REVISION)
+            return self.agents.delegate(args, setup, local or self.checkout(), self.admin.root, kit,
+                                        self.admin.agent_methodology)
 
     def simulate(self, events, code=0):
         process = Mock(stdin=io.StringIO(), stdout=io.StringIO("".join(json.dumps(e) + "\n" for e in events)))
@@ -240,6 +242,70 @@ class Agents(unittest.TestCase):
             return next(pending)
 
         self.probe.side_effect = probe
+
+    def test_restored_methodology_uses_its_own_revision_and_the_kit_adapter(self):
+        kit = "c" * 40
+        self.admin.local.managed_revision.return_value = kit
+        self.admin.agent_folder = Mock(return_value=self.home)
+        for name in setup.TERMINAL_AGENTS:
+            self.admin.open_agent(name)
+            self.assertIn(REVISION, self.launch.call_args.args[0][-1])
+            self.document.assert_called_with(self.admin.root, kit, "adapters/terminal-agent.md", isolated=True)
+        self.grant()
+        self.delegation_probes()
+        local = self.checkout()
+        with patch.object(self.agents, "run_agent", return_value="DONE") as run:
+            self.assertEqual(self.invoke(local=local, kit=kit), 0, self.err.getvalue())
+            self.assertIn(REVISION, run.call_args.args[2]["message"]["content"])
+            local.git_document.assert_called_once_with(self.admin.root, kit, "adapters/terminal-agent.md", isolated=True)
+
+    def test_different_edition_at_same_revision_withholds_result(self):
+        self.grant()
+        self.delegation_probes()
+
+        def switch_edition(*args):
+            self.admin.agent_methodology.return_value = (REVISION, {"local_version": "c" * 64})
+            return "PRIVATE"
+
+        with patch.object(self.agents, "run_agent", side_effect=switch_edition):
+            self.assertEqual(self.invoke(), 1)
+            self.assertIn("Cambió la edición", self.err.getvalue())
+            self.assertNotIn("PRIVATE", self.out.getvalue())
+
+    def test_conflict_prevents_launch_checks_and_memory_for_every_agent(self):
+        scope = dict(self.agents.project_scope(PROJECT), operations=["record"], checks=["github-read"])
+        for tool in ("claude", "agy", "codex"):
+            self.agents.save_grants(setup, tool, {}, {"Demo": scope})
+            for stage in ("before", "during", "after_check"):
+                with self.subTest(tool=tool, stage=stage):
+                    def conflict(*args):
+                        self.admin.agent_methodology.side_effect = ValueError("METHODOLOGY_BASE_CHANGED")
+                        return "Stopped"
+
+                    def probe(command, **kwargs):
+                        if command == ["luchtar", "memory", "scope"]:
+                            return 0, json.dumps(PROJECT)
+                        self.assertEqual(command[0], "gh")
+                        conflict()
+                        return 0, json.dumps({"nameWithOwner": "demo/app"})
+
+                    self.admin.agent_methodology.side_effect = None
+                    if stage == "before":
+                        conflict()
+                    self.probe.reset_mock()
+                    self.probe.side_effect = probe
+                    with (patch.object(setup, "agent_session", return_value=True),
+                          patch.object(self.agents, "native_request", return_value=([], {})),
+                          patch.object(self.agents, "run_agent", return_value="DONE") as run):
+                        if stage == "during":
+                            run.side_effect = conflict
+                        task = dict(TASK, memory={"summary": "test"})
+                        self.assertEqual(self.invoke(tool, task=task, check="github-read", extra=["--record"]), 1)
+                        self.assertEqual(run.call_count, int(stage != "before"))
+                        checks = [c for c in self.probe.call_args_list if c.args[0][0] == "gh"]
+                        self.assertEqual(len(checks), int(stage == "after_check"))
+                        self.assertNotIn('"result"', self.out.getvalue())
+                        self.assertIn("metodología", self.err.getvalue())
 
     def test_codex_uses_catalog_session_and_explicit_sandbox(self):
         self.grant("codex")

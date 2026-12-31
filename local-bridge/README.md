@@ -456,6 +456,10 @@ El Bridge y `luchtar --methodology` verifican primero el único original instala
 
 Si el Markdown oficial cambia, la lectura devuelve `METHODOLOGY_BASE_CHANGED` hasta que el operador revise las diferencias en la TUI. Si solo cambia el SHA del kit y el texto oficial sigue idéntico, la edición sigue vigente. Cada Job conserva la versión seleccionada en su primera admisión, incluso tras un reintento con la misma clave. La consulta MCP del navegador devuelve la versión vigente en el momento de la consulta. El editor es exclusivamente local.
 
+Tras restaurar el Bridge, usa en `--revision` el SHA que devuelve `luchtar --methodology`. El adaptador se carga desde el kit verificado, que puede tener otra revisión. Si el lector anterior solo admite el original, la CLI bloquea las ediciones locales y la apertura del editor. El Bridge anterior solo mostrará el original. Para recuperar la personalización, vuelve a una versión del Bridge compatible con el editor. Se conserva el historial.
+
+La delegación valida la revisión y la edición del Job al prepararlo, antes de lanzar la CLI, antes de cada comprobación, antes de escribir memoria y antes de entregar el resultado. Un conflicto detiene los pasos restantes. Revisa los efectos ya realizados antes de repetir.
+
 El [punto de entrada de Browser Chat](../adapters/browser-chat.md) recupera [Project OS](../PROJECT_OS.md). Git, builds y los agentes comparten el terminal general. Desde las CLI, [Jobs de terminal](../docs/PRODUCT.md#jobs-de-terminal) utiliza el mismo motor.
 
 Para Codex CLI, Claude Code o Antigravity CLI, prepara el [permiso por proyecto](../README.md#delegar-desde-chatgpt). En la conversación vinculada, usa `submit_terminal_job` con `cwd` en la raíz del checkout, una clave de solicitud única y estos argumentos. Sustituye las revisiones por SHA completos y elige la CLI y el modelo exactos autorizados.
