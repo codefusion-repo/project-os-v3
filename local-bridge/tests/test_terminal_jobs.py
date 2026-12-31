@@ -912,6 +912,8 @@ print("result")
         result = blobs.register(self.actor, ident, "artifact", None)
         self.assertEqual(result["artifact_id"], blobs.register(self.actor, ident, "artifact", None)["artifact_id"])
         alias = blobs.register(self.actor, ident, "artifact", "other label")
+        with self.assertRaisesRegex(ValueError, "JOB_NOT_FOUND"):
+            self.jobs.list_artifacts("user_other", ident)
         with self.assertRaisesRegex(ValueError, "ARTIFACT_NOT_FOUND"):
             blobs.get("user_other", result["artifact_id"])
         source.write_bytes(b"other")

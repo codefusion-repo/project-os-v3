@@ -431,6 +431,8 @@ def delegate(argv, tools, local, root, revision):
         require(permitted(tools, options, project), "Se retiró la autorización.")
         result = run_agent(options, command, message, env)
         verify_result(options, local, root, env, tools, project, entry)
+        require(permitted(tools, options, project),
+                "Se retiró la autorización. Revisa los efectos del Job antes de repetir.")
         print(json.dumps({"result": result}, ensure_ascii=False))
         return 0
     except DelegationError as exc:

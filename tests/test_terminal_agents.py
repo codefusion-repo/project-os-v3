@@ -6,7 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 from test_administration import selector, setup, tui
 
@@ -372,6 +372,25 @@ class Agents(unittest.TestCase):
                 self.assertIn('"exit_code": ' + str(code), self.out.getvalue())
                 self.assertEqual("DONE" in self.out.getvalue(), code == 0)
                 self.assertNotIn("SYNTHETIC_OUTPUT", self.out.getvalue() + self.err.getvalue())
+
+    def test_revocation_during_inference_or_last_check_withholds_result(self):
+        scope = {**self.agents.project_scope(PROJECT), "checks": ["npm-test"]}
+
+        def revoke(*args, **kwargs):
+            self.agents.save_grants(setup, "claude", {"Demo": scope}, {})
+            return DEFAULT
+
+        for check in (None, "npm-test"):
+            self.agents.save_grants(setup, "claude", {}, {"Demo": scope})
+            self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, '{"loggedIn":true}'), (0, json.dumps(PROJECT))]
+            with patch.object(self.agents, "run_agent", return_value="PRIVATE") as native, \
+                    patch.object(self.agents.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                last_step = run if check else native
+                last_step.side_effect = revoke
+                self.assertEqual(self.invoke(check=check), 1)
+                self.assertIn("Se retiró la autorización", self.err.getvalue())
+                self.assertNotIn("PRIVATE", self.out.getvalue())
 
     def test_recheck_after_inference_observes_project_change(self):
         grant = {**self.agents.project_scope(PROJECT), "checks": ["npm-test"]}

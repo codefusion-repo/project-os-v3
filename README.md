@@ -228,7 +228,7 @@ Para detener un encargo usa `luchtar jobs cancel ID`. Si quedó interrumpido usa
 
 En **Resultado y eventos** compara el modelo y el esfuerzo pedidos con los que la CLI confirmó. El esfuerzo previo de Antigravity corresponde a una consulta anterior al turno. Un agente declarado al enviar un Job local identifica la sesión que lo pidió. Los campos vacíos indican que no hay evidencia.
 
-Para conservar un archivo de un Job usa `luchtar jobs register-artifact ID RUTA`. Revisa su tamaño y SHA-256 en `luchtar jobs evidence ID`. Recupera la copia privada con `luchtar jobs get-artifact ID_ARTEFACTO` y comprueba `verified`.
+Para conservar un archivo de un Job usa `luchtar jobs register-artifact ID RUTA`. Busca su ID, tamaño y SHA-256 con `luchtar jobs list-artifacts ID`. Recupera la copia privada con `luchtar jobs get-artifact ID_ARTEFACTO` y comprueba `verified`. Para reanudar una descarga por páginas, usa `--cursor` con el último `next_cursor` confirmado. Decodifica cada página de base64 y comprueba el tamaño y SHA-256 del archivo reconstruido.
 
 ### Seguir los Jobs del Bridge
 
@@ -287,7 +287,7 @@ Si se interrumpe la actualización, abre `luchtar` y revisa el intento antes de 
 | Error 401 o 403 | Revisa el consentimiento, el usuario y la URL del recurso. Comprueba los permisos de Platform y el permiso Browser del túnel. |
 | Falta una guía | Abre una sesión nueva y consulta `luchtar skills` en Ubuntu. Si falta una dependencia, está desactivada o exige una petición explícita, el agente no recibirá una guía incompleta. Revisa [Guías oficiales](#guías-oficiales) y las preferencias de Codex. En ChatGPT, comprueba que el complemento incluya `skill_context`. |
 | El monitor muestra datos antiguos | Pulsa **Actualizar**. Una lectura fallida no garantiza que la cola esté vacía. |
-| El teléfono no aparece | Revisa el cable y la autorización. Si ADB está detenido, ejecuta `adb.exe start-server` en Windows. **Desconectar dispositivo** elimina el registro. |
+| El teléfono no aparece | Revisa el cable y la autorización. Si ADB está detenido, ejecuta `adb.exe start-server` en PowerShell. Si no está en el PATH, usa `& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" start-server` o la ruta de tu SDK. Con el teléfono registrado y el inventario pendiente, ejecuta `luchtar -AndroidUsb Actualizar` y pulsa F5 en ADB. **Desconectar dispositivo** elimina el registro. |
 | No se graba la app | Comprueba el paquete, el foco, la accesibilidad y la versión 1.3 del auxiliar. Respeta las ventanas protegidas. Consulta el historial antes de repetir. |
 
 Si necesitas [soporte](SUPPORT.md), informa de la versión y los pasos sin enviar credenciales, identificadores privados ni grabaciones. La instalación del auxiliar de Android en un teléfono que nunca lo haya tenido sigue pendiente de validación física.

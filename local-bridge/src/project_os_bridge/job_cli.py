@@ -33,7 +33,7 @@ def add_commands(commands):
     listing.add_argument("--origin", choices=ORIGINS)
     listing.add_argument("--cursor", type=int)
     listing.add_argument("--limit", type=int, default=20)
-    for name in ("status", "evidence", "cancel", "reconcile"):
+    for name in ("status", "evidence", "list-artifacts", "cancel", "reconcile"):
         action = actions.add_parser(name)
         action.add_argument("job_id")
         if name == "status":
@@ -67,6 +67,8 @@ def operate(args, queue, actor):
             time.sleep(min(0.25, remaining))
     if args.operation == "evidence":
         return queue.evidence(actor, args.job_id, args.stream, args.cursor, args.limit)
+    if args.operation == "list-artifacts":
+        return queue.list_artifacts(actor, args.job_id)
     if args.operation == "cancel":
         return queue.cancel(actor, args.job_id)
     if args.operation == "reconcile":
@@ -98,7 +100,7 @@ def execute(args, root, maintenance, owner, *, enrich=lambda result, queue, acto
         if len(data) > 16384:
             raise ValueError("STDIN_LIMIT")
         payload = data.decode("utf-8")
-    read = args.operation in ("list", "status", "evidence", "get-artifact")
+    read = args.operation in ("list", "status", "evidence", "list-artifacts", "get-artifact")
     transfer = args.operation in ("register-artifact", "get-artifact")
     if args.local_only:
         # Serialize admission with first registration and adoption. A partial

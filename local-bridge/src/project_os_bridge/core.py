@@ -394,6 +394,17 @@ class Jobs:
             unconfirmed = sum(row["cleanup"] == "unconfirmed" for row in reservations)
             yield rows, running, unconfirmed, scopes
 
+    @staticmethod
+    def _artifact_refs(conn, ident):
+        return [dict(item) for item in conn.execute(
+            "SELECT id AS artifact_id,name,label,size,sha256 FROM artifacts "
+            "WHERE job_id=? ORDER BY created_at,rowid", (ident,))]
+
+    def list_artifacts(self, actor, ident):
+        with self.transaction(write=False) as conn:
+            self.owned(conn, actor, ident)
+            return {"job_id": ident, "artifacts": self._artifact_refs(conn, ident)}
+
     def evidence(self, actor, ident, stream, cursor, limit):
         if not 0 <= cursor <= LOG_LIMIT or not 1 <= limit <= 16384:
             raise ValueError("INVALID_LOG_PAGE")
@@ -401,8 +412,7 @@ class Jobs:
             row = self.owned(conn, actor, ident)
             events = [dict(event) for event in conn.execute(
                 "SELECT at,state FROM job_events WHERE job_id=? ORDER BY rowid", (ident,))]
-            artifacts = [dict(item) for item in conn.execute(
-                "SELECT id AS artifact_id,name,label,size,sha256 FROM artifacts WHERE job_id=? ORDER BY created_at", (ident,))]
+            artifacts = self._artifact_refs(conn, ident)
         result = {**self.status(row), "input_sha256": row["input_digest"],
                   "stdin_bytes": row["stdin_bytes"], "events": events, "artifacts": artifacts}
         if row["state"] in TERMINAL:

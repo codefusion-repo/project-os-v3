@@ -1,5 +1,7 @@
 """Exercise terminal Jobs with the UI runtime, no service or browser credentials."""
 from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+import base64
+import hashlib
 import io
 import json
 import os
@@ -71,6 +73,38 @@ class LocalJobs(unittest.TestCase):
         self.assertEqual(page["page"]["bytes_base64"], "c2Ft")
         self.assertFalse(page["verified"])
         self.assertFalse(self.root.exists())
+
+    def test_resume_artifact_from_private_listing_after_restart(self):
+        ident = self.call("submit", "--key", "bundle", "--", "/bin/true")["job_id"]
+        other = self.call("submit", "--key", "other", "--", "/bin/true")["job_id"]
+        self.call("run")
+        data = bytes(range(256)) * 211
+        source = self.home / "demo.aab"
+        source.write_bytes(data)
+        register = ("register-artifact", ident, source.name, "--label", "build")
+        ref = self.call(*register)["artifact_id"]
+        self.assertEqual(self.call(*register)["artifact_id"], ref)
+        source.unlink()
+        digest = hashlib.sha256(data).hexdigest()
+        refs = [{"artifact_id": ref, "name": source.name, "label": "build", "size": len(data), "sha256": digest}]
+        self.assertEqual(self.call("list-artifacts", ident), {"job_id": ident, "artifacts": refs})
+        self.assertEqual(self.call("evidence", ident)["artifacts"], refs)
+        self.assertEqual(self.call("list-artifacts", other)["artifacts"], [])
+        # Each call reopens the queue. Resume using only the ID and last confirmed offset.
+        recovered = bytearray()
+        while True:
+            part = self.call("get-artifact", ref, "--cursor", str(len(recovered)))
+            self.assertFalse(part["verified"])
+            page = part["page"]
+            self.assertEqual(page["cursor"], len(recovered))
+            recovered.extend(base64.b64decode(page["bytes_base64"], validate=True))
+            self.assertEqual(page["next_cursor"], len(recovered))
+            if not page["has_more"]:
+                break
+            self.assertGreater(len(page["bytes_base64"]), 0)
+        self.assertEqual(len(recovered), refs[0]["size"])
+        self.assertEqual(hashlib.sha256(recovered).hexdigest(), digest)
+        self.assertTrue(self.call("get-artifact", ref)["verified"])
 
     def test_standalone_monitor_shares_cli_status_without_a_browser_or_service(self):
         from project_os_bridge import admin

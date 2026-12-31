@@ -28,7 +28,7 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 La [apertura interactiva](../README.md#empezar-con-claude-code-o-antigravity-cli) comparte selector de carpeta, revisión y adaptador. `tools/terminal_agents.py` construye los argumentos nativos. Cada agente conserva su sesión. El inventario separa instalación, sesión, archivo de permisos, autorización vigente y cuota. La verificación explícita consulta el estado nativo. En Antigravity también consulta el grupo Gemini mediante `agy --no-server usage --json`. El grupo puede tener disponibilidad parcial. La cuota de un modelo concreto y la identidad de cuenta siguen sin confirmarse. En Codex y Claude se conserva `unknown` para la cuota.
 
-Para [delegar con el Bridge](../local-bridge/README.md#metodología-común-y-continuidad-de-ejecución), la consola guarda por herramienta los proyectos autorizados, su revisión y sus repositorios en un archivo privado bajo `~/.config/project-os/delegations`. El Job consulta solo el ámbito vigente antes de iniciar la CLI. La lectura de decisiones sigue la ruta normal de memoria del proyecto. Al cambiar la sesión o actualizar desde la consola, se retiran los permisos de esa CLI. Ante un cambio de cuenta externo, revoca y renueva los permisos antes de delegar.
+Para [delegar con el Bridge](../local-bridge/README.md#metodología-común-y-continuidad-de-ejecución), la consola guarda por herramienta los proyectos autorizados, su revisión y sus repositorios en un archivo privado bajo `~/.config/project-os/delegations`. El Job comprueba el ámbito antes de iniciar la CLI y vuelve a comprobar el permiso antes de entregar el resultado. Si se revoca durante el encargo, comprueba los cambios, las pruebas y la memoria antes de reintentar. La retirada no deshace efectos anteriores. La lectura de decisiones sigue la ruta normal de memoria del proyecto. Al cambiar la sesión o actualizar desde la consola, se retiran los permisos de esa CLI. Ante un cambio de cuenta externo, revoca y renueva los permisos antes de delegar.
 
 ### Matriz de paridad funcional
 
@@ -58,19 +58,19 @@ Cada fila describe el resultado comprobable y su fuente. La apertura usa la [TUI
 | Consultar `integrations` y diagnósticos | Real | Sim | Real | Real | `operational_diagnostics`. El ensayo de CLI usó un inventario sintético. El acceso a cuentas se verifica por separado |
 | Contexto de issues y desarrollo con `github` y Git | Ruta | Ruta | Ruta | Real | `github_context`. Validar también PR, CI y permisos de publicación |
 | Encargo delegado con `delegate` | Real | Sim | Real | Real | `submit_terminal_job`. Edición local mediante `edit`, comprobando la base y el permiso |
-| Comprobaciones posteriores con `--check` | Real | Sim | Real | Real | Pasaron `git-diff` y `python-tests`. La consulta de GitHub usó un doble en el encargo. Queda probar `npm-test`, `npm-build` y `flutter-test` sobre sus proyectos en #335 |
+| Comprobaciones posteriores con `--check` | Real | Sim | Real | Real | Pasaron `git-diff`, `python-tests`, `npm-test` y `npm-build`. El encargo de GitHub usó un doble. Probar Flutter desde el Bridge no acredita `flutter-test` desde cada CLI |
 | Admitir y ejecutar en `jobs` | Ruta | Ruta | Ruta | Real | `submit_terminal_job`. La vía local usa argv y ejecución en primer plano sin instancia |
 | Consultar cola y evidencias | Ruta | Ruta | Ruta | Real | `list_jobs`, `get_job_status`, `get_job_evidence` |
 | Cancelar y recuperar | Ruta | Ruta | Ruta | Parcial | `cancel_job`, `reconcile_job`. Reinicio del motor en una cola de ensayo, sin interrumpir el servicio operativo |
-| Artefactos con tamaño y huella | Ruta | Ruta | Ruta | Ruta | `register_artifact`, `get_artifact`. Evidencia local y remota en #334. Entregas en #335 |
-| QA Android con `ADB`, capturas y simulación | Parcial | Parcial | Parcial | Ruta | `visual_exchange`. Falta canal visual equivalente en terminal |
+| Artefactos con tamaño y huella | Parcial | Sim | Parcial | Real | `register_artifact`, `get_artifact`. El operador recuperó por ID la página de cada encargo delegado. El listado local se prueba con la misma cola |
+| QA Android con `ADB`, capturas y simulación | Parcial | Parcial | Parcial | Real | `visual_exchange` con un productor cooperativo y grabación asistida en teléfono. Falta canal visual equivalente en terminal |
 | Entorno, versiones y servicio | Parcial | Parcial | Parcial | Ruta | `health`. El transporte y los túneles son específicos de ChatGPT |
 | Actualización y recuperación local desde la TUI | Ruta | Ruta | Ruta | Ruta | `maintenance_update`, `maintenance_status`, `maintenance_rollback`. Validar en una instalación de prueba |
 | Cuentas en `aws`, `oci`, `gcloud`, `infisical` | Ruta | Parcial | Parcial | Ruta | `AWS CLI v2`, `OCI CLI`, `Google Cloud CLI`, `Infisical`. Verificar el recurso y las denegaciones |
 | Publicación con `vercel`, `netlify`, `cloudflare`, `firebase` | Ruta | Parcial | Parcial | Ruta | `Vercel`, `Netlify`, `Cloudflare`, `Firebase`. Verificar destino y reversión |
 | Datos y errores con `supabase`, `sentry` | Ruta | Parcial | Parcial | Ruta | `Supabase`, `Sentry`. Verificar sesión y alcance de los cambios |
 | Entregas con `drive`, `resend`, `play` | Ruta | Parcial | Parcial | Ruta | `Google Drive`, `Resend`, `Google Play`. Comprobar el efecto antes de reintentar |
-| SDK, builds y pruebas de aplicaciones | Ruta | Parcial | Parcial | Ruta | Probar Node, Flutter, Unity, Android y los escenarios descritos abajo |
+| SDK, builds y pruebas de aplicaciones | Parcial | Sim | Parcial | Real | Node en los cuatro recorridos. Expo, React Native, Flutter, Flame, Unity y Android con Java y Gradle desde el Bridge |
 
 La [aceptación por superficie](../local-bridge/WSL-VALIDATION.md#aceptación-de-paridad) requiere éxito, denegación y recuperación. Al cambiar la CLI o el catálogo MCP, actualizar esta tabla y la evidencia del [seguimiento principal](https://github.com/codefusion-repo/project-os-v3/issues/326).
 
@@ -94,6 +94,7 @@ La [aceptación por superficie](../local-bridge/WSL-VALIDATION.md#aceptación-de
 | `status` | `ID [--wait SEGUNDOS]` de 0 a 30. Si vence el plazo, consulta el mismo ID |
 | `evidence` | `ID [--stream stdout o stderr] [--cursor BYTES] [--limit BYTES]`. Sin stream devuelve metadatos y eventos |
 | `register-artifact` | `ID RUTA [--label TEXTO]`. Registra una copia privada del archivo. Las rutas relativas parten de la carpeta del Job |
+| `list-artifacts` | `ID`. Lista los artefactos de ese Job por orden de registro con ID, nombre, etiqueta, tamaño y SHA-256. Omite rutas y contenido |
 | `get-artifact` | `ID_ARTEFACTO [--cursor BYTES] [--limit BYTES]`. Sin cursor verifica la copia completa. Para páginas comprueba tamaño y SHA-256 al reconstruir |
 | `cancel` | `ID`. Comprueba luego el estado terminal y la limpieza |
 | `reconcile` | `ID`. Actualiza la evidencia de limpieza tras una interrupción. Verifica los efectos externos antes de repetir |
