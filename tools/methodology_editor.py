@@ -48,7 +48,7 @@ def split(text):
             if opening:
                 marker = opening[1]
                 fence = re.compile(" " * indents[-1] + r" {0,3}" + marker[0] + "{%d,}" % len(marker) + r"[ \t]*")
-            if not blocks or (not nested and item) or (previous_blank and not line[0].isspace()):
+            if not blocks or (not nested and (item or opening)) or (previous_blank and not line[0].isspace()):
                 blocks.append(line)
             else:
                 blocks[-1] += line
@@ -81,7 +81,7 @@ def slot_keys(values, previous, column, key):
     return slots
 
 
-def align_converged(before, after, key, left, right):
+def align_converged(before, after, key, left, right, previous):
     """If just one side changed to the other's exact text, reuse its unambiguous slot."""
     old = [key(value) for value in before]
     new = [key(value) for value in after]
@@ -93,21 +93,45 @@ def align_converged(before, after, key, left, right):
         if old_counts[text] != 1 or text not in positions:
             continue
         j = positions[text]
+        # A shared heading cannot turn a separate addition or deletion into a rename.
+        if before[i] != after[j]:
+            slot = left[i][0] if left[i][0] is not None else right[j][0]
+            if slot is None or None in previous[slot]:
+                continue
         if left[i][0] is None and right[j] not in known_left:
             left[i] = right[j]
         elif right[j][0] is None and left[i] not in known_right:
             right[j] = left[i]
 
 
+def body_text(parts):
+    """Use the same separators as the saved Markdown, including a missing final newline."""
+    if not parts:
+        return ""
+    return "".join(part if part.endswith(("\r", "\n")) else part + "\n" for part in parts[:-1]) + parts[-1]
+
+
+def visible_blocks(items, column):
+    return [pair[column] for pair in items if pair[column] is not None]
+
+
 def keep_boundaries(items, parsed):
     """Keep independent menu entries when the same body parses as fewer blocks."""
-    visible = [text for _, text in items if text is not None]
-    if len(visible) <= len(parsed):
-        return parsed
-    # render inserts a line break between entries without a final newline.
-    parts = [text if text.endswith(("\r", "\n")) else text + "\n" for text in visible[:-1]]
-    parts.append(visible[-1])
-    return visible if "".join(parts) == "".join(parsed) else parsed
+    visible = visible_blocks(items, 1)
+    if len(visible) > len(parsed) and body_text(visible) == "".join(parsed):
+        return visible
+    return parsed
+
+
+def renamed_sections(previous):
+    """Recover instruction history only when both bodies identify one earlier section."""
+    matches = {}
+    for (old, new), items in previous:
+        if old is None or new is None:
+            continue
+        bodies = tuple(body_text(visible_blocks(items, column)) for column in (0, 1))
+        matches[bodies] = items if bodies not in matches else None
+    return matches
 
 
 def reconcile(before, after, previous, key=str):
@@ -118,7 +142,7 @@ def reconcile(before, after, previous, key=str):
 
     left = slot_keys(before, previous, 0, key)
     right = slot_keys(after, previous, 1, key)
-    align_converged(before, after, key, left, right)
+    align_converged(before, after, key, left, right, previous)
     for tag, i, j, k, end in SequenceMatcher(None, left, right).get_opcodes():
         if tag == "equal":
             for index in range(i, j):
@@ -134,14 +158,17 @@ def reconcile(before, after, previous, key=str):
 
 def compare(original, edited, previous=()):
     headings = [pair for pair, _ in previous] if previous and original != edited else None
+    renamed = renamed_sections(previous) if headings else {}
     result = []
     for left, right, slot in reconcile(split(original), split(edited), headings, lambda section: section[0]):
         a, before = left or (None, [])
         b, after = right or (None, [])
-        # A new heading during a merge has no known slots. Match only identical blocks.
         prior = () if headings else None
         if slot is not None:
             prior = previous[slot][1]
+        elif renamed and left and right:
+            prior = renamed.get(("".join(before), "".join(after))) or ()
+        if prior:
             after = keep_boundaries(prior, after)
         items = [[old, new] for old, new, _ in reconcile(before, after, prior)]
         result.append([[a, b], items])
@@ -216,7 +243,7 @@ def change_block(ui, blocks, index):
 
 def update_blocks(items, edited):
     """Align edits with visible text. Deleted originals have no line in the editor."""
-    visible = [text for _, text in items if text is not None]
+    visible = visible_blocks(items, 1)
     remaining = iter(items)
     for before, after in pairs(visible, edited):
         if before is None:
@@ -318,7 +345,7 @@ def diff(before, after, label):
 
 
 def preview(ui, before, after, label):
-    lines = [line.rstrip("\r\n") for line in diff(before, after, label)]
+    lines = [line.rstrip("\r\n").replace("\t", "⟦TAB⟧") for line in diff(before, after, label)]
     ui.show(TITLE, lines or ["Sin diferencias."])
 
 

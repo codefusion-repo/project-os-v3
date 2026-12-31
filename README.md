@@ -114,6 +114,8 @@ En el menú principal, elige **Project OS → la sección → la instrucción**.
 
 Si una entrada es inválida, se conserva el último cambio válido del borrador. Si al editar varios elementos juntos resulta ambiguo qué texto sustituye a cada uno, verás eliminaciones y adiciones por separado. Al restaurar una instrucción, revisa también esas adiciones. Para mantener una correspondencia exacta, edita cada instrucción por separado.
 
+Puedes cambiar el título de una sección. Dos secciones pueden tener el mismo título. Al resolver cambios, el editor consulta el historial y los dos cuerpos de texto para identificar un cambio de nombre. Si una sección oficial pasa a llamarse igual que una adición independiente con otro contenido, restaurarla conserva la adición. En la comparación, `⟦TAB⟧` representa un tabulador. El archivo conserva la tabulación original.
+
 Al resolver cambios oficiales, el editor compara cada versión con su propio historial. Si una edición anterior muestra como modificación una regla que querías agregar por separado, elige **Restaurar y conservar mi texto como adición**. Revisa ambas instrucciones antes de guardar. El historial anterior permanece intacto.
 
 Compara el borrador con lo guardado o con el original. **Revisar y guardar** muestra las diferencias y pide confirmación. Para deshacer un guardado, elige **Recuperar la versión anterior** y revisa el resultado. **Restaurar todo** prepara la versión oficial y descarta las adiciones cuando confirmes el guardado.

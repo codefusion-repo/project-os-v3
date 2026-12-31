@@ -298,6 +298,70 @@ class LocalMethodology(unittest.TestCase):
         self.assertEqual(items, [["- A\n  - anidada\n"] * 2, ["- B\n\n", "- Conservar\n\n"]])
         self.assertEqual(self.read(), merged)
 
+    def test_accepted_official_rename_keeps_the_last_paragraph_and_addition_separate(self):
+        self.original = (selector.ROOT / "PROJECT_OS.md").read_text()
+        index = len(editor.split(self.original)) - 1
+        title, blocks = editor.split(self.original)[index]
+        self.operate([index, "add", "back", "save"], ["Regla añadida"])
+        self.resolve_change(title, "## Título actualizado\n\n")
+        items = store.edition(store.current())["sections"][index][1]
+        self.assertEqual(items[-2:], [[blocks[-1], blocks[-1]], [None, "Regla añadida\n\n"]])
+        self.operate([index, len(items) - 2, "delete", "back", "save"])
+        self.assertEqual(self.read(), self.original.removesuffix(blocks[-1]) + "Regla añadida\n\n")
+        self.operate([index, len(items) - 2, "restore", "back", "save"])
+        self.assertEqual(self.read(), self.original + "Regla añadida\n\n")
+
+    def test_official_rename_to_an_independent_title_does_not_absorb_it(self):
+        addition = "## Personal\n\n- Regla propia\n"
+        self.operate([2, "delete", "add", "save"], [addition])
+        saved = self.read()
+        self.original = SOURCE.replace("## Dos", "## Personal")
+        self.operate(["merge", "save"], [saved])
+        self.assertEqual(self.read(), saved)
+        self.operate([2, "restore", "save"])
+        self.assertEqual(self.read(), self.original + addition)
+        self.operate(["previous", "save"], approvals=[True, True])
+        self.assertEqual(self.read(), saved)
+
+    def test_resolving_a_local_rename_does_not_absorb_a_deleted_section(self):
+        self.operate([2, "delete", "add", "save"], ["## Personal\n\n- Mi texto\n"])
+        saved = self.read()
+        self.original = SOURCE.replace("- B", "- Nueva")
+        merged = saved.replace("- B", "- Nueva").replace("## Personal", "## Dos")
+        self.operate(["merge", "save"], [merged])
+        self.operate([2, "restore", "save"])
+        self.assertEqual(self.read(), self.original + "## Dos\n\n- Mi texto\n")
+
+    def test_identical_bodies_with_different_history_do_not_transfer_slots(self):
+        pairs = [["- A\n", None], [None, "- B\n"]]
+        previous = [[["## A\n"] * 2, pairs], [["## B\n"] * 2, [["- A\n", "- B\n"]]]]
+        merged = editor.compare("## C\n- A\n", "## C\n- B\n", previous)
+        self.assertEqual(merged[1][1], pairs)
+
+    def test_standalone_and_nested_examples_with_no_blank_line(self):
+        for fence in ("~~~", chr(96) * 3):
+            for pad in ("", "  "):
+                example = f"{pad}{fence}sh\n{pad}## literal\n{pad}{fence}\n"
+                text = "- A\n" + example + "- B\n"
+                expected = ["- A\n" + example] if pad else ["- A\n", example]
+                self.assertEqual(editor.split(text)[0][1], expected + ["- B\n"])
+
+    def test_independent_fence_survives_neighbor_change_and_deletion(self):
+        self.original = "## Inicio\n\n- A\n## Fin\n\n- B\n"
+        example = "~~~sh\necho ejemplo\n~~~"
+        self.operate([1, "add", "add", "back", "save"], [example, "- C"])
+        self.resolve_change("- A", "- Actualizada")
+        self.operate([1, 0, "delete", "back", "save"])
+        self.assertEqual(self.read(), "## Inicio\n\n" + example + "\n\n- C\n\n## Fin\n\n- B\n")
+
+    def test_preview_preserves_the_direction_of_tab_changes_after_terminal_cleanup(self):
+        plain = "- Regla\n"
+        for before, after, sign in [("\t" + plain, plain, "-"), (plain, "\t" + plain, "+")]:
+            editor.preview(self.ui, before, after, "Guardada")
+            rows = [tui.clean(line) for line in self.ui.show.call_args.args[1]]
+            self.assertIn(sign + "⟦TAB⟧- Regla", rows)
+            self.assertEqual(sum("⟦TAB⟧" in line for line in rows), 1)
+
     def test_structural_failure_keeps_last_valid_draft(self):
         self.operate([1, 0, "edit", "add", "back", "save"],
                      ["- Válida", "  ~~~sh\n  echo hola\n~~~"])
