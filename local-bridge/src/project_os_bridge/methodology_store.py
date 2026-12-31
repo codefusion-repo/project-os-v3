@@ -83,6 +83,20 @@ def current():
     return token
 
 
+def validate_ids(sections, ids):
+    """A move may occur once on each side, never twice in the same document."""
+    for side in (0, 1):
+        seen = set()
+        for (heading, blocks), (uid, keys) in zip(sections, ids, strict=True):
+            if heading[side] is None:
+                continue
+            for pair, key in [(heading, uid), *zip(blocks, keys, strict=True)]:
+                if pair[side] is not None:
+                    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key) or key in seen:
+                        raise ValueError("METHODOLOGY_INTEGRITY")
+                    seen.add(key)
+
+
 def edition(token):
     if token == OFFICIAL:
         return None
@@ -96,6 +110,8 @@ def edition(token):
     record = json.loads(data)
     if record["sections"] is not None:
         validate(render(record["sections"]))
+        if "ids" in record:
+            validate_ids(record["sections"], record["ids"])
     return record
 
 
@@ -124,7 +140,7 @@ def publish(path, data):
             temporary.unlink(missing_ok=True)
 
 
-def save(sections, expected, revision, original, verify):
+def save(sections, expected, revision, original, verify, *, ids=None):
     # A reset has no local Markdown. The verified original may be outside the editor's grammar.
     if sections is not None:
         text = render(sections)
@@ -133,9 +149,11 @@ def save(sections, expected, revision, original, verify):
             raise ValueError("METHODOLOGY_BASE_CHANGED")
         if text == original:
             sections = None
-    payload = json.dumps({"revision": revision, "parent": expected,
-                          "sections": sections},
-                         ensure_ascii=False, separators=(",", ":")).encode()
+    record = {"revision": revision, "parent": expected, "sections": sections}
+    if sections is not None and ids is not None:
+        validate_ids(sections, ids)
+        record["ids"] = ids
+    payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
     if len(payload) > LIMIT * 12:
         raise ValueError("METHODOLOGY_LIMIT")
     token = digest(payload)

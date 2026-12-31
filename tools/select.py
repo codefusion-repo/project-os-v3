@@ -232,6 +232,16 @@ def verified_methodology():
     return SOURCE_VERSION, methodology()
 
 
+def methodology_catalog(revision):
+    """Only read metadata from the same verified Git revision as the official text."""
+    if not project_local.distribution_expected(ROOT):
+        return None
+    path = "tools/methodology_ids.json"
+    if not project_local.git(ROOT, "ls-tree", revision, "--", path, isolated=True).stdout:
+        return None  # A restored revision may predate the ID catalog.
+    return json.loads(project_local.git_document(ROOT, revision, path, isolated=True))
+
+
 def methodology_reader():
     # Like select.py, the reader belongs to the verified kit. A restored Bridge
     # receipt may select a different revision for the Markdown itself.

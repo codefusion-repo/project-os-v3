@@ -132,9 +132,12 @@ class MethodologyTests(unittest.TestCase):
         editor = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(editor)
         initial = "# Demo\n\n## Rules\n\n- First\n- Second\n"
+        ids = [[f"{1:032x}", [f"{2:032x}"]], [f"{3:032x}", [f"{4:032x}", f"{5:032x}"]]]
 
         def publish(kit, text):
             (kit / "PROJECT_OS.md").write_text(text)
+            catalog = {"sha256": methodology_store.digest(text.encode()), "sections": ids}
+            (kit / "tools/methodology_ids.json").write_text(json.dumps(catalog))
             sha = self.commit(kit)
             for ref in ("installed-v1", "integrated-main-v1"):
                 self.git(kit, "update-ref", "refs/project-os/" + ref, sha)
@@ -173,6 +176,10 @@ class MethodologyTests(unittest.TestCase):
                     header, _, body = result.stdout.partition("\n")
                     self.assertIn(sha, header)
                     self.assertEqual(body, doc["content"])
+                    for uid, children in ids:
+                        for key in (uid, *children):
+                            self.assertNotIn(key, body)
+                            self.assertNotIn(key, header)
                     if "local_version" in doc:
                         self.assertIn(doc["local_version"], header)
                         self.assertIn(doc["effective_sha256"], header)
@@ -187,7 +194,10 @@ class MethodologyTests(unittest.TestCase):
                 def verified():
                     doc = methodology.document(kit, CANONICAL, sha, "PROJECT_OS.md")
                     return sha, doc["content"]
-                editor.edit(ui, methodology_store, verified)
+                spec = importlib.util.spec_from_file_location("managed", kit / "tools/select.py")
+                managed = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(managed)
+                editor.edit(ui, methodology_store, verified, managed.methodology_catalog)
 
         home, kit, sha = install("one")
         other = install("two")
@@ -205,6 +215,13 @@ class MethodologyTests(unittest.TestCase):
         compare(home, kit, sha, None)
         merged = updated.replace("First", "Local")
         run_editor(["diff", "merge", "save"], [merged])
+        compare(home, kit, sha, merged)
+        with patch.dict(os.environ, HOME=str(home)):
+            record = methodology_store.edition(methodology_store.current())
+            self.assertEqual(record["ids"], ids)
+        run_editor([1, 0, "down", "back", "save"], [])
+        compare(home, kit, sha, merged.replace("- Local\n- Updated", "- Updated\n- Local"))
+        run_editor(["previous", "save"], [])
         compare(home, kit, sha, merged)
         compare(*other, initial)
         run_editor(["reset", "save"], [])

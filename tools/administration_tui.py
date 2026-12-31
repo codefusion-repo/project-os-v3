@@ -505,6 +505,7 @@ class Administration:
         self.local = selector.project_local
         self.memory_command = selector.memory_command
         self.verified_methodology = getattr(selector, "verified_methodology", None)
+        self.methodology_catalog = getattr(selector, "methodology_catalog", None)
         self.agent_methodology = getattr(selector, "agent_methodology", None)
         self.admin_command = getattr(selector, "admin_command", None)
         self.root = selector.ROOT
@@ -645,7 +646,7 @@ class Administration:
             editor = self.load_tool("methodology_editor")
             store = self.load_tool("methodology_store",
                                    relative="local-bridge/src/project_os_bridge/methodology_store.py")
-            editor.edit(self.ui, store, self.verified_methodology)
+            editor.edit(self.ui, store, self.verified_methodology, self.methodology_catalog)
         except (OSError, ValueError) as exc:
             message = {
                 "METHODOLOGY_CONCURRENT_EDIT": "Otra sesión guardó cambios. Vuelve a abrir el editor.",

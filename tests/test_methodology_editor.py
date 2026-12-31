@@ -1,8 +1,10 @@
 """Exercise the operator's menu without requiring a terminal or a live installation."""
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from uuid import uuid4
 from unittest.mock import Mock, patch
 
 from test_administration import selector, setup, tui
@@ -48,6 +50,206 @@ class LocalMethodology(unittest.TestCase):
             self.assertEqual(terminal.markdown("Sección", "## "), "## Tres\n- Regla")
             keys.send_text("cambio\x07")
             self.assertIsNone(terminal.markdown("Cancelar", "Texto"))
+
+    def identity_catalog(self):
+        path = selector.ROOT / "tools/methodology_ids.json"
+        return json.loads(path.read_text())
+
+    def current_draft(self):
+        record = store.edition(store.current())
+        return editor.decode(record["sections"], record["ids"])
+
+    def test_versioned_catalog_is_complete_unique_and_bound_to_official_bytes(self):
+        original = (selector.ROOT / "PROJECT_OS.md").read_bytes().decode()
+        catalog = self.identity_catalog()
+        ids = editor.catalog_ids(original, catalog)
+        draft = editor.compare(original, original, ids=ids)
+        self.assertEqual(editor.encode(draft)[1], ids)
+        with self.assertRaises(ValueError):
+            editor.catalog_ids(original + "\n", catalog)
+        ids[1][1][0] = ids[0][0]
+        with self.assertRaises(ValueError):
+            editor.catalog_ids(original, catalog)
+
+    def test_catalog_follows_an_official_move_rename_and_rewrite_with_local_edits(self):
+        self.original = "## Uno\n\n- A\n- B\n\n## Dos\n\n- C\n"
+        ids = [[uuid4().hex, [uuid4().hex for _ in items]] for _, items in editor.split(self.original)]
+        self.admin.methodology_catalog = lambda rev: {"sha256": store.digest(self.original.encode()), "sections": ids}
+        self.operate([1, 0, "edit", "add", "back", "save"], ["- Personal", "- Extra"])
+        previous = store.current()
+        before = self.current_draft()
+        self.assertEqual(before[1][1][0].uid, ids[1][1][0])
+        extra = before[1][1][-1].uid
+        old = self.original
+        self.original = "## Dos\n\n- C\n## Nueva\n\n- B\n- Nueva A\n\n"
+        self.revision = "b" * 40
+        ids[1][1].reverse()
+        ids[1], ids[2] = ids[2], ids[1]
+        merged = self.original.replace("- Nueva A", "- Personal") + "- Extra\n\n"
+        self.operate(["merge", "save"], [merged])
+        self.assertEqual(self.read(), merged)
+        title, blocks = self.current_draft()[2]
+        self.assertEqual(title.uid, before[1][0].uid)
+        self.assertEqual([b.uid for b in blocks], [*ids[2][1], extra])
+        self.operate([2, 1, "restore", "back", "save"])
+        self.assertEqual(self.read(), self.original + "- Extra\n\n")
+        self.assertIn("Personal", store.effective(old, token=previous)[0])
+        self.assertEqual(self.current_draft()[2][1][2].uid, extra)
+
+    def test_move_and_reopen_preserves_private_ids_and_both_render_orders(self):
+        self.original = "## Reglas\n\n- A\n- B\n- C\n"
+        self.operate([1, "add", "back", "save"], ["- D"])
+        title, entries = self.current_draft()[1]
+        ids = [e.uid for e in entries]
+        changed = "## Nuevo\n\n- C\n- A\n- D\n- B\n\n"
+        self.operate([1, "edit", "back", "save"], [changed])
+        self.assertEqual(self.read(), changed)
+        heading, moved = self.current_draft()[1]
+        self.assertEqual(heading.uid, title.uid)
+        self.assertEqual([item.uid for item in moved], [ids[2], ids[0], ids[3], ids[1]])
+        record = store.edition(store.current())
+        self.assertEqual(store.render(record["sections"], 0), self.original)
+        self.operate([1, 2, "edit", "back", "save"], ["- E"])
+        self.assertEqual(self.current_draft()[1][1][2].uid, ids[3])
+        self.operate([1, "restore", "save"])
+        self.assertEqual(self.read(), self.original)
+        self.operate(["previous", "save"], approvals=[True, True])
+        self.assertEqual(self.current_draft()[1][1][2].uid, ids[3])
+
+    def test_legacy_record_migrates_only_on_save_and_keeps_pinned_bytes(self):
+        self.original = (selector.ROOT / "PROJECT_OS.md").read_text()
+        catalog = self.identity_catalog()
+        self.admin.methodology_catalog = lambda revision: catalog
+        private = self.original + "## Personal\n\n- Regla\n"
+        token = self.save(private)
+        record = store.edition(token)
+        self.assertNotIn("ids", record)
+        path = store.directory() / token
+        snapshot = path.read_bytes()
+        self.operate(["back"])
+        self.assertEqual(store.current(), token)
+        index = len(catalog["sections"])
+        self.operate([index, 0, "edit", "back", "save"], ["- Cambio"])
+        draft = self.current_draft()
+        self.assertEqual(editor.encode(draft[:-1])[1], catalog["sections"])
+        uid = draft[index][1][0].uid
+        self.operate(["previous", "save"], approvals=[True, True])
+        self.assertEqual(self.current_draft()[index][1][0].uid, uid)
+        self.assertEqual(path.read_bytes(), snapshot)
+        self.assertEqual(store.effective(self.original, token=token)[0], private)
+
+    def test_duplicate_uuid_is_rejected_before_publishing(self):
+        rows, ids = editor.encode(editor.compare(SOURCE, SOURCE.replace("- B", "- Personal")))
+        ids[1][1][1] = ids[1][1][0]
+        with self.assertRaisesRegex(ValueError, "INTEGRITY"):
+            store.save(rows, store.current(), REVISION, SOURCE, self.verified, ids=ids)
+        self.assertEqual(store.current(), store.OFFICIAL)
+
+    def test_menu_moves_and_renames_preserve_ids_after_a_restart(self):
+        self.operate(["add", "save"], ["## Propia\n\n- Primera\n- Segunda\n"])
+        before = self.current_draft()
+        self.operate([3, "up", 2, 1, "up", "back", 1, "down", "save"])
+        after = self.current_draft()
+        self.assertEqual([s[0].uid for s in after], [before[i][0].uid for i in (0, 3, 1, 2)])
+        self.assertEqual([b.uid for b in after[1][1]], [b.uid for b in reversed(before[3][1])])
+        self.operate([1, "edit", "back", "save"], ["## Otro\n\n- Segunda\n- Primera\n"])
+        self.assertEqual(self.current_draft()[1][0].uid, before[3][0].uid)
+        self.operate(["reset", "save"], approvals=[True, True])
+        self.assertEqual(self.read(), SOURCE)
+
+    def test_menu_move_of_officials_keeps_base_order_and_can_restore_section(self):
+        self.operate([1, 1, "up", "back", 2, "up", "save"])
+        current = self.current_draft()
+        self.assertEqual(current[1][0][1], "## Dos\n\n")
+        self.assertEqual(current[2][1][0][1], "- B\n\n")
+        self.assertEqual(store.render(store.edition(store.current())["sections"], 0), SOURCE)
+        self.operate([2, "restore", 1, "down", "save"])
+        self.assertEqual(self.read(), SOURCE)
+
+    def test_new_local_copy_has_a_fresh_id_even_when_text_is_identical(self):
+        self.operate([1, "add", "add", "back", "save"], ["- Igual", "- Igual"])
+        copies = self.current_draft()[1][1][-2:]
+        self.assertNotEqual(copies[0].uid, copies[1].uid)
+        self.operate([1, 2, "delete", "back", "save"])
+        self.assertEqual(self.current_draft()[1][1][-1].uid, copies[1].uid)
+
+    def test_swapping_identical_additions_saves_the_selected_identity(self):
+        self.operate([1, "add", "add", "back", "save"], ["- Igual", "- Igual"])
+        before = self.current_draft()[1][1]
+        saved = self.read()
+        self.operate([1, 3, "up", "back", "save"])
+        self.assertIn("save", dict(self.ui.menu.call_args.args[1]))
+        after = self.current_draft()[1][1]
+        self.assertEqual(self.read(), saved)
+        self.assertEqual([b.uid for b in after[-2:]], [b.uid for b in reversed(before[-2:])])
+
+    def test_splitting_a_later_rule_after_moving_keeps_original_order(self):
+        self.operate([1, 1, "up", "back", "save"])
+        self.operate([1, 0, "edit", "back", "save"], ["- B\n- Extra"])
+        self.assertEqual(self.read(), SOURCE.replace("- A\n  - anidada\n- B\n\n", "- B\n- Extra\n\n- A\n  - anidada\n"))
+        self.assertEqual(store.render(store.edition(store.current())["sections"], 0), SOURCE)
+
+    def test_legacy_different_partition_can_cancel_or_return_to_original(self):
+        self.original = (selector.ROOT / "PROJECT_OS.md").read_text()
+        self.admin.methodology_catalog = lambda revision: self.identity_catalog()
+        private = self.original + "\nLocal\n"
+        token = store.save([[[self.original, private], []]], store.current(), REVISION, self.original, self.verified)
+        self.operate([], approvals=[False])
+        self.assertEqual(store.current(), token)
+        self.operate(["save"], approvals=[True, True])
+        self.assertEqual(self.read(), self.original)
+        self.assertEqual(store.effective(self.original, token=token)[0], private)
+
+    def test_legacy_merge_into_new_catalog_preserves_matching_official_ids(self):
+        legacy = editor.compare(self.original, self.original)
+        legacy[1][1][1][1] = "- Mía\n\n"
+        store.save(legacy, store.OFFICIAL, REVISION, self.original, self.verified)
+        self.original += "\n## Nueva\n\n- Extra\n"
+        ids = [[uuid4().hex, [uuid4().hex for _ in items]] for _, items in editor.split(self.original)]
+        self.admin.methodology_catalog = lambda rev: {"sha256": store.digest(self.original.encode()), "sections": ids}
+        self.operate(["merge", "save"], [self.original.replace("- B", "- Mía")])
+        self.assertEqual(self.current_draft()[1][1][1].uid, ids[1][1][1])
+        self.operate([1, 1, "restore", "back", "save"])
+        self.assertEqual(self.read(), self.original)
+
+    def test_same_name_inserted_before_local_keeps_both_sections(self):
+        mine = "## Personal\n\n- Solo local\n"
+        official = "## Personal\n\n- Solo oficial\n"
+        self.operate(["add", "save"], [mine])
+        self.original += official
+        self.operate(["merge", "save"], [self.original + mine])
+        sections = store.edition(store.current())["sections"]
+        self.assertEqual(editor.section_label(sections[3]), "Original · Personal")
+        self.assertEqual(editor.section_label(sections[4]), "Agregada · Personal")
+        self.operate([3, 0, "delete", "back", "save"])
+        self.operate([3, "restore", "save"])
+        self.assertEqual(self.read(), self.original + mine)
+
+    def test_unrelated_paragraph_change_keeps_last_instruction_independent(self):
+        self.original = (selector.ROOT / "PROJECT_OS.md").read_text()
+        index = len(editor.split(self.original)) - 1
+        _, blocks = editor.split(self.original)[index]
+        self.operate([index, "add", "back", "save"], ["Regla independiente"])
+        self.resolve_change(blocks[0], "Cambio de ensayo.\n\n")
+        items = store.edition(store.current())["sections"][index][1]
+        self.assertEqual(items[-2:], [[blocks[-1], blocks[-1]], [None, "Regla independiente\n\n"]])
+        self.operate([index, len(items) - 2, "delete", "back", "save"])
+        self.assertEqual(self.read(), self.original.removesuffix(blocks[-1]) + "Regla independiente\n\n")
+        self.operate([index, len(items) - 2, "restore", "back", "save"])
+        self.assertEqual(self.read(), self.original + "Regla independiente\n\n")
+
+    def test_reverting_order_keeps_other_edit_and_removes_false_restores(self):
+        first = "## Reglas\n\n- A\n- B\n- C\n\n"
+        self.original = first + "## Extra\n\n- Otra\n"
+        self.operate([2, 0, "edit", "back", "save"], ["- Privada"])
+        saved = self.read()
+        swapped = first.replace("- A\n- B", "- B\n- A")
+        self.operate([1, "edit", "back", "save"], [swapped])
+        self.assertEqual(self.read(), saved.replace(first, swapped))
+        self.operate([1, "edit", "back", "save"], [first])
+        self.assertEqual(self.read(), saved)
+        section = store.edition(store.current())["sections"][1]
+        self.assertEqual(editor.section_label(section), "Original · Reglas")
 
     def test_official_roundtrip_and_markdown_boundaries(self):
         for doc in (SOURCE, (selector.ROOT / "PROJECT_OS.md").read_text(),
