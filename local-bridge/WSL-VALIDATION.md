@@ -52,6 +52,24 @@ Guarda el trabajo de todas las cargas WSL antes de cerrar la VM por un cambio gl
 
 5. En una instancia de prueba realiza el [traspaso de memoria](../docs/PRODUCT.md#memoria-compartida) con dos proyectos y datos sintéticos. Usa un único túnel y el mismo operador. Agrupa frontend y backend, y deja un tercer repositorio en otro proyecto. Comprueba que **Guardar proyecto** aplica la selección sin pedir otra vez el nombre y que **Volver** cancela antes de guardar. Comprueba que el bloque de alta solo contiene `project_ref` y que el primer chat sin referencia no puede acceder. Escribe en frontend y lee desde backend y otro chat. Comprueba versiones, reintentos, sugerencias, búsqueda y relaciones. Intenta cambiar de destino, usar otro operador y abrir el checkout ajeno desde un Job. Revoca el proyecto entre admisión y ejecución y verifica que el segundo proyecto sigue disponible. Repite el alta con datos de la 2.8 y confirma que se conservan originales y relaciones sin duplicar notas.
 
+### Delegación de lectura desde ChatGPT
+
+Esta prueba manual para desarrolladores usa una CLI real por Job y puede consumir cuota. Autoriza cada agente por separado. Usa una cuenta de pruebas en el WSL del Bridge, sin personalizaciones que inyecten información privada. El directorio temporal separa la muestra del checkout, pero el proceso conserva la identidad del usuario de Linux. La prueba no instala herramientas, no inicia sesión y no habilita permisos permanentes.
+
+1. Comprueba la revisión y la memoria desde Browser Chat y la terminal en el checkout de Luchtar. Verifica versión, acceso y cuota en el entorno del Job. Para [Claude Code](https://code.claude.com/docs/en/cli-reference) usa `claude auth status`. Para [Antigravity CLI](https://antigravity.google/docs/cli/headless/) usa `agy login --status`, `agy models` y `agy usage --json`. No compartas las respuestas de autenticación. El caso de Antigravity se limita a una variante de Gemini con cuota visible.
+2. Con `submit_terminal_job` usa la raíz del checkout, una clave única y los argumentos del ejemplo aplicable. Sustituye el modelo y el esfuerzo por una combinación admitida de tu cuenta. Elige el identificador completo. No cambies de proveedor ante un error.
+
+   ```text
+   python3 -IB tests/smoke_delegation.py agy --model gemini-helium-medium --effort medium
+   python3 -IB tests/smoke_delegation.py claude --model claude-sonnet-5 --effort medium
+   ```
+
+3. Contrasta estado, evidencia y limpieza por el mismo ID en ChatGPT y Job Monitor. Si el plazo de espera se agota, recupera el Job original. Tras una interrupción, reconcilia antes de repetir. Una denegación, una cuota desconocida en Antigravity, un cambio de modelo o un resultado incompleto impiden acreditar la lectura.
+
+El agente recibe una suma de dos números aleatorios en un archivo temporal del Job. Debe leerlo y contestar sin modificarlo. La prueba exige el evento de lectura, la respuesta exacta, el modelo y modo esperados y la integridad final de la muestra. Se descartan los eventos y mensajes sin publicar sus contenidos. La consulta previa de esfuerzo de Antigravity y el identificador de variante no constituyen una medición independiente durante la inferencia. La prueba tampoco acredita acceso del agente al checkout real, metodología, memoria, TUI ni escritura autónoma.
+
+La suite automática usa eventos simulados. Ejecuta `python3 -m unittest discover -s tests -p test_smoke_delegation.py` sin sesiones ni gasto.
+
 ### Ventana Android instalada
 
 1. Usa el [procedimiento del auxiliar](../README.md#preparar-un-dispositivo) en un dispositivo de pruebas autorizado. Verifica el permiso, la versión, el origen, la actividad exacta y el número de APK. Conserva esos datos para compararlos al terminar.
