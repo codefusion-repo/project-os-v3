@@ -22,6 +22,7 @@ from .core import (DB_TIMEOUT, LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WIT
                    WORKER_DB_TIMEOUT, checkout_scope, database_busy, now)
 from .credential_output import OutputGuard
 from .job_tracking import delegation
+from . import methodology_store
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
 from .process_owner import identity, ordinary_ruleset
@@ -249,6 +250,7 @@ def dispatch(jobs, job, enabled, ruleset=None):
             env = dict(os.environ)
             # Native clients can preserve structured evidence in the existing Job directory.
             env["PROJECT_OS_JOB_EVIDENCE"] = str(path)
+            env[methodology_store.PIN] = payload.get("methodology_version", methodology_store.OFFICIAL)
             env["LUCHTAR_MEMORY_BINDING"] = payload.get("memory_binding", "")
             for key in (ANDROID_FD, VISUAL_FD, "LUCHTAR_TERMINAL_AGENT", "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
                 env.pop(key, None)

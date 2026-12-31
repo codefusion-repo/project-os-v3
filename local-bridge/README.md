@@ -20,7 +20,7 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 20 operaciones con
 | `reconcile_job(job_id)` | Escritura | Usa la identidad durable, el resultado del owner, el cambio de boot o la quiescencia del cgroup registrada. Conserva `INTERRUPTED`, registra limpieza observada y señala efectos que requieren verificación. |
 | `register_artifact(job_id,path,label*)` | Escritura | Selecciona archivo regular del usuario, por ruta absoluta o relativa al cwd. Conserva una copia privada deduplicada por SHA-256. Devuelve identidad, tamaño, digest y forma de recuperación. |
 | `get_artifact(artifact_id,cursor*,limit*=16384)` | Lectura | Sin cursor verifica los bytes conservados y ofrece recuperación inline hasta 48 KiB. Con cursor devuelve una página base64 privada y la huella esperada; el receptor verifica la copia reconstruida. |
-| `methodology_context(expected_revision*)` | Lectura | Devuelve únicamente `PROJECT_OS.md` en `documents`, con la revisión instalada, el origen y el SHA del blob. El SHA opcional exige coincidencia exacta. |
+| `methodology_context(expected_revision*)` | Lectura | Devuelve únicamente `PROJECT_OS.md` en `documents`, con la [procedencia de la versión efectiva](#metodología-común-y-continuidad-de-ejecución). El SHA opcional exige coincidencia exacta con la revisión instalada. |
 | `maintenance_update(expected_sha,target_sha,wheel_sha256,ci_run_id,request_key)` | Escritura | Solicitud durable de actualización del kit. Comprueba opt-in de mantenimiento existente, identidad de instalación, main, CI, digest y quiescencia. |
 | `maintenance_rollback(expected_sha,target_sha,wheel_sha256,request_key)` | Escritura | Solicita restaurar el único respaldo inmediato compatible y verificado. |
 | `maintenance_status(request_key)` | Lectura | Estado y diagnóstico durable de mantenimiento. Conserva la clave para observarlo tras reinicio. |
@@ -451,6 +451,10 @@ Worker y coordinador procesan resultados terminales, incluidas cancelaciones e i
 Si el aviso devuelve HTTP 403 con `sender_domain_not_verified`, comprueba el dominio exacto del remitente en **Domains** del equipo de Resend que emitió la clave. Verifica el dominio o usa **Reconectar** con un remitente de un dominio verificado y vuelve a autorizar **Notificaciones** si cambió la identidad. El siguiente evento elegible sirve para comprobar el resultado. Otros 403 pueden tener causas distintas. Una clave limitada al envío puede carecer de acceso a la consulta de dominios.
 
 ## Metodología común y continuidad de ejecución
+
+El Bridge y `luchtar --methodology` verifican primero el único original instalado. Sin edición conservan el formato anterior, con `blob_sha` en el documento MCP. Una edición se identifica por `provenance=local_customization_over_verified_git_blob`. El documento incluye `official_blob_sha` para el original, `local_version` para la edición, `effective_sha256` para los bytes UTF-8 de `content` y `edited_at_revision` para la base del último guardado. El encabezado de terminal separa el SHA instalado, el blob oficial, la edición local y la huella del contenido. Excluye la primera línea al comparar los bytes.
+
+Si el Markdown oficial cambia, la lectura devuelve `METHODOLOGY_BASE_CHANGED` hasta que el operador revise las diferencias en la TUI. Si solo cambia el SHA del kit y el texto oficial sigue idéntico, la edición sigue vigente. Cada Job conserva la versión seleccionada en su primera admisión, incluso tras un reintento con la misma clave. La consulta MCP del navegador devuelve la versión vigente en el momento de la consulta. El editor es exclusivamente local.
 
 El [punto de entrada de Browser Chat](../adapters/browser-chat.md) recupera [Project OS](../PROJECT_OS.md). Git, builds y los agentes comparten el terminal general. Desde las CLI, [Jobs de terminal](../docs/PRODUCT.md#jobs-de-terminal) utiliza el mismo motor.
 
