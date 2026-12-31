@@ -47,15 +47,19 @@ TUNNEL = {"tool": "tunnel-client", "release": "tunnel-client"}
 LAUNCHER_NAME = "luchtar"
 
 
+def terminal_environment():
+    # Keep session locations and the Job binding without forwarding ambient service tokens.
+    allowed = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "TZ",
+               "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+               "GH_CONFIG_DIR", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME",
+               "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING"}
+    return {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LC_")}
+
+
 def native_environment(args):
     tool = Path(args[0]).name
     if tool in {"claude", "agy"}:
-        # Keep the native login and the project binding, never import another provider's secrets.
-        allowed = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "TZ",
-                   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                   "GH_CONFIG_DIR", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME",
-                   "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING"}
-        return {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LC_")}
+        return terminal_environment()
     if tool == "vercel":
         env = installer_environment(Path.home())
         if "--global-config" in args:

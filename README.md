@@ -82,7 +82,9 @@ Necesitas ChatGPT web con permiso para servidores MCP personalizados, una organi
 
 Para usar Claude Code o Antigravity CLI sin interacción, primero vincula el proyecto a ChatGPT. En **Integraciones → agente → Delegaciones de ChatGPT**, selecciona el proyecto y revisa sus repositorios antes de autorizar. El proveedor podrá procesar archivos, decisiones privadas y tareas de ese proyecto. La CLI puede editar archivos y consumir cuota. Autoriza solo en tu entorno dedicado.
 
-Indica a ChatGPT el agente, modelo, esfuerzo y objetivo. Pídele que revise el resultado del Job. Si falta sesión, cuota o permiso, resuelve el bloqueo antes de repetirlo. El menú permite retirar el permiso para nuevos encargos. Si cambia el proyecto, retira el permiso anterior y vuelve a autorizar. Los Jobs activos siguen su curso. El permiso es específico de `luchtar delegate` y no restringe el acceso general de Local Bridge a la terminal.
+Al autorizar, puedes marcar comprobaciones posteriores de Git, Python, npm o Flutter. Por defecto quedan vacías. Los scripts del proyecto pueden ejecutar código modificado con tus permisos. Marca solo los que quieras permitir en todos los repositorios del proyecto. Para cambiar la lista retira y renueva la autorización.
+
+Indica a ChatGPT el agente, modelo, esfuerzo, objetivo y las comprobaciones que debe pedir. Pídele que revise el resultado del Job. Si falta sesión, cuota o permiso, resuelve el bloqueo antes de repetirlo. El menú permite retirar el permiso para nuevos encargos. Si cambia el proyecto, retira el permiso anterior y vuelve a autorizar. Los Jobs activos siguen su curso. El permiso es específico de `luchtar delegate` y no restringe el acceso general de Local Bridge a la terminal.
 
 ### Probar un Job desde ChatGPT
 
@@ -146,7 +148,7 @@ Las **skills** son guías que publican los proveedores. Tú eliges cuáles insta
 
 1. En **Integraciones → proveedor → Guías oficiales**, marca una o varias con **Espacio** y pulsa **Enter**. Para Google Play, abre **Google Cloud CLI → Guías oficiales de Google Play**.
 2. Revisa el origen y la versión. Luchtar añade a la lista las **dependencias obligatorias** que te falten. **Continuar** confirma la lista completa. **Omitir** conserva tu conexión y las guías que ya tienes.
-3. Abre una sesión nueva en cualquiera de los dos agentes y describe la tarea. El agente puede leer la guía y todas sus dependencias en una sola consulta, sin repetir guías ni abrir enlaces opcionales.
+3. Abre una sesión nueva en el agente elegido y describe la tarea. El agente puede leer la guía y todas sus dependencias en una sola consulta, sin repetir guías ni abrir enlaces opcionales.
 
 **Prueba con Drive y Gmail.** En Google Drive, marca `recipe-email-drive-link`. Luchtar incluirá las guías de Workspace, Drive y Gmail que te falten. Confirma la selección y prueba esta petición en una sesión nueva.
 
@@ -199,6 +201,27 @@ También puedes usar Unity con Unity CLI, el editor, la licencia y los módulos 
 3. Pide al agente que verifique el AAB, el certificado de subida, la versión y el canal. Con tu autorización, Luchtar puede subirlo desde un Job y comprobar su estado. Si queda pendiente, revisa Play Console antes de reintentar. Este flujo solo distribuye a pruebas internas.
 
 ## Job Monitor
+
+### Usar Jobs desde la terminal
+
+Desde cualquiera de las tres CLI, puedes guardar un encargo en la cola sin abrir ChatGPT. En una instalación sin Bridge, ejecuta estos dos comandos desde una carpeta de prueba. El segundo procesa la cola local en primer plano.
+
+```sh
+luchtar jobs submit --key ejemplo-1 --label "Comprobar Python" -- python3 --version
+luchtar jobs run
+```
+
+Si ya tienes el Bridge configurado, omite `run`. El servicio procesa la cola compartida cuando está habilitado. Copia el `job_id` de la respuesta y reemplaza `ID` en los siguientes comandos.
+
+```sh
+luchtar jobs list --limit 10
+luchtar jobs status ID --wait 10
+luchtar jobs evidence ID --stream stdout
+```
+
+Para detener un encargo usa `luchtar jobs cancel ID`. Si quedó interrumpido usa `luchtar jobs reconcile ID`. Verifica la limpieza y los cambios antes de repetir. Cada encargo nuevo requiere una clave distinta.
+
+### Seguir los Jobs del Bridge
 
 Con Local Bridge puedes seguir hasta siete Jobs independientes a la vez. Prueba la API mientras compilas la app en otro repositorio. Las tareas que comparten carpeta o subcarpetas esperan su turno. Solo un Job puede usar el canal Android a la vez. Los comandos directos de los agentes interactivos se ven en su terminal.
 

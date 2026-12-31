@@ -452,7 +452,7 @@ Si el aviso devuelve HTTP 403 con `sender_domain_not_verified`, comprueba el dom
 
 ## Metodología común y continuidad de ejecución
 
-El [punto de entrada de Browser Chat](../adapters/browser-chat.md) recupera [Project OS](../PROJECT_OS.md). Git, builds y los agentes comparten el terminal general.
+El [punto de entrada de Browser Chat](../adapters/browser-chat.md) recupera [Project OS](../PROJECT_OS.md). Git, builds y los agentes comparten el terminal general. Desde las CLI, [Jobs de terminal](../docs/PRODUCT.md#jobs-de-terminal) utiliza el mismo motor.
 
 Para Claude Code o Antigravity CLI, prepara el [permiso por proyecto](../README.md#delegar-desde-chatgpt). En la conversación vinculada, usa `submit_terminal_job` con `cwd` en la raíz del checkout, una clave de solicitud única y estos argumentos. Sustituye las revisiones por SHA completos y elige la CLI y el modelo exactos autorizados.
 
@@ -462,6 +462,8 @@ Para Claude Code o Antigravity CLI, prepara el [permiso por proyecto](../README.
   "stdin": "{\"objective\":\"Revisar el cambio\",\"constraints\":\"Solo lectura\",\"criteria\":\"Identificar regresiones\",\"evidence\":\"Pruebas locales superadas\"}"
 }
 ```
+
+Para verificar el resultado en el mismo Job añade `--check git-diff`, `--check python-tests`, `--check npm-test`, `--check npm-build` o `--check flutter-test` al final de los argumentos. Cada opción se permite una vez. Luchtar exige que el operador haya marcado esa comprobación para el agente y el proyecto. Ejecuta los comandos fijos en el orden pedido tras recibir el resultado nativo y vuelve a comprobar el checkout, el ámbito y el permiso antes de cada uno. Informa del código de salida y detiene el encargo al primer error. Una prueba o build puede ejecutar código del proyecto, incluso cambios recién realizados por el agente. Los permisos anteriores conservan la lista vacía.
 
 Para Claude usa `claude` y el identificador completo del modelo. El lanzador comprueba `luchtar memory scope` con el vínculo del Job y la autorización para esa CLI y ese proyecto. El encargo viaja por stdin. La CLI recibe el adaptador y puede consultar la metodología, la memoria, las guías y las integraciones. Se permiten ediciones en el proyecto. Las restricciones escritas en el encargo no crean un aislamiento del sistema operativo.
 

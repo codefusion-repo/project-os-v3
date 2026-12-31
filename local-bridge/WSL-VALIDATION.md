@@ -52,6 +52,17 @@ Guarda el trabajo de todas las cargas WSL antes de cerrar la VM por un cambio gl
 
 5. En una instancia de prueba realiza el [traspaso de memoria](../docs/PRODUCT.md#memoria-compartida) con dos proyectos y datos sintéticos. Usa un único túnel y el mismo operador. Agrupa frontend y backend, y deja un tercer repositorio en otro proyecto. Comprueba que **Guardar proyecto** aplica la selección sin pedir otra vez el nombre y que **Volver** cancela antes de guardar. Comprueba que el bloque de alta solo contiene `project_ref` y que el primer chat sin referencia no puede acceder. Escribe en frontend y lee desde backend y otro chat. Comprueba versiones, reintentos, sugerencias, búsqueda y relaciones. Intenta cambiar de destino, usar otro operador y abrir el checkout ajeno desde un Job. Revoca el proyecto entre admisión y ejecución y verifica que el segundo proyecto sigue disponible. Repite el alta con datos de la 2.8 y confirma que se conservan originales y relaciones sin duplicar notas.
 
+### Aceptación de paridad
+
+Para cada fila de la [matriz](../docs/PRODUCT.md#matriz-de-paridad-funcional), conserva el SHA, la versión del agente, la vía de entrada, la cuenta de prueba sin identificadores, el resultado esperado, la evidencia observada y los límites. Una autorización para un agente no se hereda al cambiar de CLI.
+
+1. Usa un proyecto sintético con dos repositorios y otro sin relación. En cada terminal abre una carpeta desde la TUI, valida el SHA, recupera una decisión y registra otra. Verifica la vuelta desde ChatGPT. Al cambiar los miembros comprueba que las autorizaciones anteriores dejan de servir. Repite con una guía que tenga requisitos obligatorios.
+2. Sin instancia, sigue [el ejemplo de Jobs](../README.md#usar-jobs-desde-la-terminal). Repite la entrada exacta y exige el mismo ID. Cambia el comando conservando la clave y comprueba el rechazo. Prueba salida de error, cancelación y dos rutas solapadas. Verifica ausencia de duplicación y limpieza antes de dar de alta la instancia de ensayo.
+3. Con el servicio activo y sin conversación abierta envía una tarea de terminal. Recupera el ID desde el monitor y después desde ChatGPT con el mismo operador. Detén solo el servicio de ensayo y confirma que la CLI no crea una cola alternativa. Reanuda y reconcilia sin repetir efectos.
+4. Para Claude Code y Antigravity solicita una comprobación sin permiso. Verifica el rechazo previo a la inferencia. En una cuenta autorizada permite solo `git-diff`. Comprueba salida cero en el ejemplo limpio y error en un cambio con espacios finales. Repite con una autorización revocada. No publiques trazas nativas ni información privada.
+
+Pruebas automatizadas en el entorno de la UI · `python -B -m unittest discover -s tests -p 'test_local_jobs.py'`, `test_terminal_agents.py` y `test_structure.py`. En el entorno del Bridge comprueba `local-bridge/tests/test_terminal_jobs.py`. Registra por separado cada comprobación física pendiente.
+
 ### Delegación de lectura desde ChatGPT
 
 Esta prueba manual para desarrolladores usa una CLI real por Job y puede consumir cuota. Autoriza cada agente por separado. Usa una cuenta de pruebas en el WSL del Bridge, sin personalizaciones que inyecten información privada. El directorio temporal separa la muestra del checkout, pero el proceso conserva la identidad del usuario de Linux. La prueba no instala herramientas, no inicia sesión y no habilita permisos permanentes.

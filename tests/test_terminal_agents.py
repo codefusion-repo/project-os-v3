@@ -100,7 +100,7 @@ class Agents(unittest.TestCase):
 
     def test_ui_permission_is_per_project_and_per_agent(self):
         self.admin.query = Mock(return_value={"projects": [PROJECT]})
-        self.ui.menu.side_effect = ["delegate", 0, "back"] * 3
+        self.ui.menu.side_effect = ["delegate", 0, [], "back"] * 2 + ["delegate", 0, "back"]
         self.ui.confirm.side_effect = [False, True, True]
         with patch.object(setup, "binary_version", return_value="1.2.3"):
             self.admin.agent_settings("Claude Code")
@@ -111,6 +111,17 @@ class Agents(unittest.TestCase):
             self.assertEqual(self.agents.permission_path("claude").stat().st_mode & 0o777, 0o600)
             self.admin.agent_settings("Claude Code")
             self.assertFalse(self.agents.grants(setup, "claude"))
+
+    def test_operator_can_select_checks_or_cancel_without_saving(self):
+        self.admin.query = Mock(return_value={"projects": [PROJECT]})
+        self.ui.menu.side_effect = ["delegate", 0, None, "back", "delegate", 0, ["git-diff"], "back"]
+        self.ui.confirm.return_value = True
+        with patch.object(setup, "binary_version", return_value="1.2.3"):
+            self.admin.agent_settings("Claude Code")
+            self.assertFalse(self.agents.grants(setup, "claude"))
+            self.admin.agent_settings("Claude Code")
+        self.assertEqual(self.agents.grants(setup, "claude")["Demo"]["checks"], ["git-diff"])
+        self.assertFalse(self.agents.grants(setup, "agy"))
 
     def test_session_changes_refuse_busy_jobs_and_revoke_on_logout(self):
         self.grant()
@@ -148,8 +159,10 @@ class Agents(unittest.TestCase):
         local.git_document.return_value = "Adapter"
         return local
 
-    def invoke(self, tool="claude", model="claude-test", task=TASK, local=None):
+    def invoke(self, tool="claude", model="claude-test", task=TASK, local=None, check=None):
         args = [tool, "--revision", REVISION, "--base", BASE, "--model", model, "--effort", "medium"]
+        if check:
+            args += ["--check", check]
         self.out, self.err = io.StringIO(), io.StringIO()
         with patch("sys.stdin", io.StringIO(json.dumps(task))), contextlib.redirect_stdout(self.out), \
                 contextlib.redirect_stderr(self.err):
@@ -183,6 +196,56 @@ class Agents(unittest.TestCase):
         self.assertEqual(output[-1], {"result": "914"})
         self.assertIsNone(output[1]["observed_effort"])
 
+    def test_old_grant_never_enables_scripts_and_failed_check_blocks_success(self):
+        self.grant()
+        scope = self.agents.project_scope(PROJECT)
+        self.probe.return_value = (0, json.dumps(PROJECT))
+        with patch.object(self.agents, "run_agent", return_value="PRIVATE") as native, \
+                patch.object(self.agents.subprocess, "run") as run:
+            self.assertEqual(self.invoke(check="python-tests"), 1)
+            native.assert_not_called()
+            run.assert_not_called()
+            self.agents.save_grants(setup, "claude", {"Demo": scope},
+                                    {"Demo": {**scope, "checks": ["python-tests"]}})
+            for code in (1, 0):
+                run.return_value.returncode = code
+                self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, '{"loggedIn":true}'), (0, json.dumps(PROJECT))]
+                self.assertEqual(self.invoke(check="python-tests"), code)
+                self.assertEqual(run.call_args.args[0], self.agents.CHECKS["python-tests"])
+                self.assertNotIn("LUCHTAR_MEMORY_BINDING", run.call_args.kwargs["env"])
+                self.assertIn('"exit_code": ' + str(code), self.out.getvalue())
+                self.assertEqual("PRIVATE" in self.out.getvalue(), code == 0)
+
+    def test_real_test_command_after_simulated_delegation(self):
+        grant = {**self.agents.project_scope(PROJECT), "checks": ["python-tests"]}
+        self.agents.save_grants(setup, "claude", {}, {"Demo": grant})
+        tests = self.home / "tests"
+        tests.mkdir()
+        with contextlib.chdir(self.home), patch.object(self.agents, "run_agent", return_value="DONE"):
+            for code in (0, 1):
+                (tests / "test_example.py").write_text(
+                    "import os, unittest\nclass Example(unittest.TestCase):\n"
+                    "    def test_result(self):\n"
+                    "        print('SYNTHETIC_OUTPUT')\n"
+                    "        self.assertNotIn('LUCHTAR_MEMORY_BINDING', os.environ)\n"
+                    f"        self.assertEqual({code}, 0)\n")
+                self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, '{"loggedIn":true}'), (0, json.dumps(PROJECT))]
+                self.assertEqual(self.invoke(check="python-tests"), code)
+                self.assertIn('"exit_code": ' + str(code), self.out.getvalue())
+                self.assertEqual("DONE" in self.out.getvalue(), code == 0)
+                self.assertNotIn("SYNTHETIC_OUTPUT", self.out.getvalue() + self.err.getvalue())
+
+    def test_recheck_after_inference_observes_project_change(self):
+        grant = {**self.agents.project_scope(PROJECT), "checks": ["npm-test"]}
+        self.agents.save_grants(setup, "agy", {}, {"Demo": grant})
+        self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, ""), (0, json.dumps(dict(PROJECT, revision=3)))]
+        with patch.object(self.agents, "native_request", return_value=([], {})), \
+                patch.object(self.agents, "run_agent", return_value="PRIVATE"), \
+                patch.object(self.agents.subprocess, "run") as run:
+            self.assertEqual(self.invoke("agy", "gemini-test-medium", check="npm-test"), 1)
+            run.assert_not_called()
+            self.assertNotIn("PRIVATE", self.out.getvalue())
+
     def test_fail_closed_before_inference(self):
         popen, _ = self.simulate([])
         self.assertEqual(self.invoke(), 1)
@@ -207,7 +270,7 @@ class Agents(unittest.TestCase):
                 "permissionMode": "acceptEdits"}
         ok = {"type": "result", "subtype": "success", "is_error": False, "result": "PRIVATE"}
         for events in [[init, dict(ok, is_error=True)], [init, dict(ok, permission_denials=["Read"])],
-                       [dict(init, permissionMode="bypassPermissions"), ok], [init],
+                       [dict(init, permissionMode="bypassPermissions"), ok], [dict(init, effort="high"), ok], [init],
                        [init, {"type": "assistant", "message": {"model": "other"}}, ok]]:
             self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, '{"loggedIn":true}')]
             self.simulate(events)

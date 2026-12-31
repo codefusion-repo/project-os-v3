@@ -514,6 +514,8 @@ def main():
     recording.add_argument("seconds", type=int)
     commands.add_parser("qa-helper").add_argument("device", choices=("usb", "emulator"))
     commands.add_parser("qa-recent")
+    from . import job_cli
+    job_cli.add_commands(commands)
     monitor = commands.add_parser("jobs")
     monitor.add_argument("--cursor", type=int)
     monitor.add_argument("--state", choices=STATES)
@@ -577,6 +579,16 @@ def main():
             print(json.dumps(result))
             if not (result["browser_revoked"] and result["jobs_observed"] and (not stopping or result["service"])):
                 parser.exit(1, "LOCAL_WITHDRAWAL_UNCONFIRMED: inspect native status and private Job evidence.\n")
+            return
+        if action == "terminal-jobs":
+            try:
+                result = job_cli.execute(args, root, maintenance, instance_owner)
+            except ValueError as exc:
+                category = str(exc)
+                if not (category.isupper() and len(category) <= 80 and category.replace("_", "").isalnum()):
+                    category = "INVALID_JOB_REQUEST"
+                parser.exit(2, category + "\n")
+            print(json.dumps(result, ensure_ascii=True))
             return
         if action == "memory":
             try:

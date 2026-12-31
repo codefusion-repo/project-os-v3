@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 import tempfile
 
-from .core import Jobs
+from .core import Jobs, check_idle_jobs
 from .lifecycle import exclusive_lifecycle
 from .private_paths import private_directory
 
@@ -22,7 +22,7 @@ def local_state():
 
 
 def first_registration(state, args, execute):
-    # Publish the database only after a successful, interactive registration.
+    # Publish the database only after the first registration or Job succeeds.
     with tempfile.TemporaryDirectory(dir=state.parent, prefix=".luchtar-init-") as folder:
         initial = Path(folder) / "state"
         initial.mkdir(mode=0o700)
@@ -62,12 +62,14 @@ def adopt_projects(destination, subject):
     state = local_state()
     if not state.exists():
         return
+    # Never switch queues while a standalone Job still owns a reservation.
+    check_idle_jobs(state)
     with Jobs(state, read_only=True).transaction(write=False) as source:
         projects = memory_scope.project_list(source, LOCAL)
         if not projects:
             return
         prompt = (f"Hay {len(projects)} proyectos locales. ¿Copiar su historial en este equipo para que "
-                  "Codex y la cuenta de ChatGPT autorizada lo compartan? Se conserva el original. "
+                  "los agentes de terminal y ChatGPT lo compartan? Se conserva el original. "
                   "Pulsa Intro para cancelar el alta. [s/N] ")
         if ("PROJECT_OS_JOB_EVIDENCE" in os.environ or not sys.stdin.isatty()
                 or input(prompt).strip().casefold() != "s"):
