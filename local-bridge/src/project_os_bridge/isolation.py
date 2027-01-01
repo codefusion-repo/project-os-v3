@@ -333,7 +333,11 @@ def prepare():
     user = args.user
     base = BASE / user
     root = base / "root"
-    for path in (BASE, base, root, root / "etc"):
+    # systemd resolves NoExecPaths while establishing the mount namespace.
+    # Pre-create fixed targets, including /tmp, before the first activation.
+    targets = ("etc", "tmp", "project", "home", "home/" + user, "usr", "usr/bin",
+               "usr/lib", "usr/lib64", "usr/share")
+    for path in (BASE, base, root, *(root / target for target in targets)):
         path.mkdir(exist_ok=True)
         trusted(path)
     try:
