@@ -140,7 +140,7 @@ class IsolatedExecution(unittest.TestCase):
                          f"BindPaths={self.path}:/project:norbind", "KillMode=control-group",
                          "NoNewPrivileges=yes", "RestrictNamespaces=yes", "CapabilityBoundingSet=\n",
                          "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateIPC=yes", "socket socketpair",
-                         "NoExecPaths=+/project", "-+/proc", "-+/run", "-+/project/.git",
+                         "NoExecPaths=+/project", "-+/proc", "-+/run/WSL", "-+/project/.git",
                          "-+/project/.project-os", "StandardInput=socket"):
             self.assertIn(expected, service)
         self.assertNotIn("/mnt/", service)

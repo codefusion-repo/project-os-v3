@@ -264,7 +264,8 @@ RootDirectory={BASE}/{user}/root
 BindReadOnlyPaths=/usr/bin /usr/lib /usr/lib64 /usr/share {PROGRAM}:/operator.py
 BindPaths={project}:/project:norbind {record.pw_dir}:/home/{user}:norbind
 TemporaryFileSystem=/tmp:mode=1777,size=256M,noexec,nosuid,nodev
-InaccessiblePaths=-+/proc -+/sys -+/run -+/usr/lib/wsl
+# RootDirectory has a private /run. Leave /run/host/os-release to systemd.
+InaccessiblePaths=-+/proc -+/sys -+/run/WSL -+/run/systemd/private -+/usr/lib/wsl
 InaccessiblePaths=-+/project/.git -+/project/.project-os -+/project/.luchtar -+/project/.ssh
 InaccessiblePaths=-+/project/.env -+/project/.env.local -+/project/.git-credentials
 NoExecPaths=+/project +/home/{user}
@@ -335,7 +336,7 @@ def prepare():
     root = base / "root"
     # systemd resolves NoExecPaths while establishing the mount namespace.
     # Pre-create fixed targets, including /tmp, before the first activation.
-    targets = ("etc", "tmp", "project", "home", "home/" + user, "usr", "usr/bin",
+    targets = ("etc", "tmp", "run", "project", "home", "home/" + user, "usr", "usr/bin",
                "usr/lib", "usr/lib64", "usr/share")
     for path in (BASE, base, root, *(root / target for target in targets)):
         path.mkdir(exist_ok=True)
