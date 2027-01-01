@@ -52,7 +52,7 @@ def terminal_environment():
     allowed = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "TZ",
                "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                "GH_CONFIG_DIR", "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME",
-               "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING", "LUCHTAR_METHODOLOGY_VERSION"}
+               "PROJECT_OS_JOB_EVIDENCE", "LUCHTAR_MEMORY_BINDING"}
     return {k: v for k, v in os.environ.items() if k in allowed or k.startswith("LC_")}
 
 

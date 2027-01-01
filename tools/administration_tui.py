@@ -342,23 +342,6 @@ class Terminal:
         finally:
             self.clear()
 
-    def markdown(self, title, default):
-        keys = KeyBindings()
-
-        @keys.add("c-s")
-        def accept(event):
-            event.app.exit(result=event.app.current_buffer.text)
-
-        @keys.add("c-g")
-        def cancel(event):
-            event.app.exit(result=None)
-
-        try:
-            return prompt(title + " · Ctrl+S revisar · Ctrl+G cancelar\n", default=default,
-                          multiline=True, key_bindings=keys, style=STYLE, enable_open_in_editor=False)
-        except (EOFError, KeyboardInterrupt):
-            return None
-
     def entry(self, label, *, paths=False, default="", secret=False):
         keys = KeyBindings()
 
@@ -504,7 +487,7 @@ class Administration:
         self.load_tool = selector.load_tool
         self.local = selector.project_local
         self.memory_command = selector.memory_command
-        self.verified_methodology = getattr(selector, "verified_methodology", None)
+        self.agent_methodology = selector.verified_methodology
         self.admin_command = getattr(selector, "admin_command", None)
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
@@ -602,7 +585,7 @@ class Administration:
             self.native(resume)
         actions = {"codex": lambda: self.open_agent("Codex"), "claude": lambda: self.open_agent("Claude Code"),
                    "agy": lambda: self.open_agent("Antigravity CLI"),
-                   "projects": self.projects, "methodology": self.methodology, "integrations": self.integrations,
+                   "projects": self.projects, "integrations": self.integrations,
                    "diagnostics": self.diagnostics, "jobs": self.monitor, "qa": self.android_qa, "update": self.update}
         focus = None
         while True:
@@ -618,7 +601,6 @@ class Administration:
                 ("claude", "Abrir Claude Code — Trabajar en un proyecto de Ubuntu"),
                 ("agy", "Abrir Antigravity CLI — Trabajar en un proyecto de Ubuntu"),
                 ("projects", "Proyectos — Gestionar la memoria de los agentes"),
-                ("methodology", "Project OS — Editar o restaurar la metodología local"),
                 ("integrations", "Integraciones — Instalar y conectar proveedores"),
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
                 ("jobs", "Job Monitor — Consultar ejecuciones y resultados"),
@@ -634,25 +616,6 @@ class Administration:
                     return 0
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show("Operación pendiente", ["Consulta el estado local antes de reintentar."])
-
-    def methodology(self):
-        title = "Project OS"
-        if "PROJECT_OS_JOB_EVIDENCE" in os.environ or not self.verified_methodology:
-            self.ui.show(title, ["Abre el editor desde la consola local de Luchtar."])
-            return
-        try:
-            editor = self.load_tool("methodology_editor")
-            store = self.load_tool("methodology_store",
-                                   relative="local-bridge/src/project_os_bridge/methodology_store.py")
-            editor.edit(self.ui, store, self.verified_methodology)
-        except (OSError, ValueError) as exc:
-            message = {
-                "METHODOLOGY_CONCURRENT_EDIT": "Otra sesión guardó cambios. Vuelve a abrir el editor.",
-                "METHODOLOGY_BASE_CHANGED": "Cambió la base. Vuelve a abrir el editor para comparar.",
-                "METHODOLOGY_LIMIT": "El documento supera el límite de 64 KiB.",
-                "METHODOLOGY_EMPTY": "El documento no puede quedar vacío.",
-            }.get(str(exc), "No se confirmó la edición. Comprueba la instalación y la copia privada antes de reintentar.")
-            self.ui.show(title, [message])
 
     def agent_folder(self, name):
         repos, _ = self.project_candidates()
@@ -700,9 +663,10 @@ class Administration:
         provider = tools.NATIVE[name]
         try:
             revision = self.local.managed_revision(self.root, clean=True)
-            command = self.agents.interactive(name, tools, self.local, self.root, revision)
+            methodology_revision, _ = self.agent_methodology()
+            command = self.agents.interactive(name, tools, self.local, self.root, revision, methodology_revision)
         except (OSError, ValueError):
-            self.ui.show("Abrir " + name, ["No se pudo verificar Terminal Agent. Revisa la instalación de Luchtar."])
+            self.ui.show("Abrir " + name, ["No se pudo verificar Terminal Agent o Project OS. Revisa la instalación de Luchtar."])
             return
         if not shutil.which(provider["tool"]) and not tools.prepare_native_tool(
                 name, provider, self.ui, run=tools.probe, launch=tools.execute, which=shutil.which):

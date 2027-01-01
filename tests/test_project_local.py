@@ -325,9 +325,6 @@ class Versions(unittest.TestCase):
             kit = repo(base / '.local/share/luchtar')
             shutil.copytree(ROOT / 'tools', kit / 'tools', ignore=shutil.ignore_patterns('__pycache__'))
             shutil.copy2(ROOT / 'PROJECT_OS.md', kit / 'PROJECT_OS.md')
-            reader = Path('local-bridge/src/project_os_bridge/methodology_store.py')
-            (kit / reader).parent.mkdir(parents=True)
-            shutil.copy2(ROOT / reader, kit / reader)
             (kit / 'unrelated.txt').write_text('base')
             git(kit, 'add', '.')
             git(kit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'one')
@@ -359,7 +356,6 @@ class Versions(unittest.TestCase):
             self.assertIn(old, text)
             self.assertNotIn('CAMBIO_LOCAL_NO_OFICIAL', text)
             self.assertIn('Documentos locales distintos de la referencia:** PROJECT_OS.md', text)
-            (kit / reader).write_text("raise AssertionError('unverified reader')\n")
             central = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--methodology'],
                                      env=env, text=True, capture_output=True)
             self.assertEqual(central.returncode, 0, central.stderr)

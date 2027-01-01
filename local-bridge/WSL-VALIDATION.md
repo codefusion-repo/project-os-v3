@@ -106,6 +106,12 @@ El agente recibe una suma de dos números aleatorios en un archivo temporal del 
 
 La suite automática usa eventos simulados. Ejecuta `python3 -m unittest discover -s tests -p test_smoke_delegation.py` sin sesiones ni gasto.
 
+### Lectura oficial y finalización de delegaciones
+
+1. Usa un usuario de ensayo con archivos privados de una versión anterior. Compara el contenido de `methodology_context()` y la salida de `luchtar --methodology` sin su primera línea con el blob de `PROJECT_OS.md` de la revisión instalada. Comprueba que los archivos anteriores permanezcan intactos.
+2. Comprueba la lectura tras restaurar un Bridge compatible de otra revisión. Verifica que se seleccione el adaptador del kit y el original de la revisión del Bridge. Una procedencia distinta debe detener la lectura en la CLI.
+3. Simula una parada, una respuesta con campos repetidos y un comprobante de otra ejecución o contenido. Verifica en las tres CLI que el proceso falle antes de las comprobaciones y la escritura de memoria. En el caso positivo verifica que solo se entregue el resultado esperado.
+
 ### Ventana Android instalada
 
 1. Usa el [procedimiento del auxiliar](../README.md#preparar-un-dispositivo) en un dispositivo de pruebas autorizado. Verifica el permiso, la versión, el origen, la actividad exacta y el número de APK. Conserva esos datos para compararlos al terminar.
@@ -357,10 +363,3 @@ Usa un HOME temporal por prueba, perfiles ficticios y dobles de SSO y STS. Con l
 2. Verifica, renueva y desvincula `qa`. Conserva la sesión compartida, el otro perfil, los comentarios y las credenciales ajenas. Desvincula también el último perfil con nombre y comprueba que se puede volver a agregar con confirmación. Rechaza nombres ocupados, dependencias, fuentes mixtas y cambios concurrentes. Con un vínculo anterior de consola, incluso root, ofrece solo su retirada confirmada para ese acceso. Prueba el cierre con caché vacía. Las claves anteriores solo se retiran de una fuente inequívoca tras confirmar.
 3. Simula en paralelo las dos invocaciones documentadas con un ejecutable de prueba. Haz coincidir ambos procesos durante STS. Comprueba que cada operación mantiene su perfil, configuración temporal y región. Repite con un perfil ausente, una cuenta o rol erróneos y opciones que intenten cambiar el destino. El doble de la operación debe permanecer sin llamadas.
 4. Registra recuentos, códigos y conservación de archivos sin imprimir identidades, códigos de dispositivo ni respuestas. Estas pruebas no acreditan autorización real, permisos de recursos ni ejecución en Bridge instalado. Los procesos que ya cargaron credenciales pueden seguir usándolas hasta que expiren.
-
-### Aceptación del editor local de Project OS
-
-1. Usa dos usuarios de ensayo independientes. Compara la salida de `luchtar --methodology` sin su primera línea con `documents[0].content` de `methodology_context()`. Anota la revisión, el blob y el estado del checkout. No publiques contenido privado.
-2. En la TUI del primero edita una instrucción, elimina otra y agrega una sección con una lista y un bloque de código. Cancela una vez. Repite, compara y confirma. Verifica el SHA-256 de ambos lectores, la separación del original y la ausencia de cambios en la otra instalación, en Git y en el proyecto.
-3. Conserva un Job activo y otro en cola al guardar. Contrasta sus lecturas con un Job posterior y con un reintento del primero. Repite con Codex, Claude Code y Antigravity, distinguiendo sesiones y simulaciones. Comprueba también edición concurrente, entrada vacía, exceso de tamaño y fallo antes de publicar.
-4. Actualiza primero sin modificar el original y luego cambiando su contenido. Comprueba que el segundo caso exige resolución. Revisa las diferencias, restaura una instrucción, recupera la edición anterior y restaura todo. Verifica de nuevo ambas vías y el segundo usuario.

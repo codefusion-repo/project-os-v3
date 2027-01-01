@@ -108,15 +108,11 @@ En **Codex CLI**, **Claude Code** o **Antigravity CLI**, escribe en la terminal 
 
 Comprueba que la carpeta coincida con la que elegiste. Cuando trabajes desde ChatGPT también puedes [consultar el resultado del Job](#job-monitor).
 
-### Personalizar Project OS
+### Metodología oficial
 
-En el menú principal, elige **Project OS → la sección → la instrucción**. Puedes editar una sección completa, agregar instrucciones o recuperar elementos eliminados. El editor conserva el orden y muestra qué cambió. Usa **Ctrl+S** para volver al borrador y **Ctrl+G** para cancelar la edición del texto. Pulsa **Av Pág** para pasar de un texto largo a sus opciones.
+La terminal y Local Bridge leen un único `PROJECT_OS.md` desde la revisión oficial instalada. Consulta `luchtar --methodology` para ver el SHA y el documento. Guarda las indicaciones específicas de cada proyecto en sus notas de `AGENTS.md`.
 
-Compara el borrador con lo guardado o con el original. **Revisar y guardar** muestra las diferencias y pide confirmación. Para deshacer un guardado, elige **Recuperar la versión anterior** y revisa el resultado. **Restaurar todo** prepara la versión oficial y descarta las adiciones cuando confirmes el guardado.
-
-La edición es privada de tu usuario de Ubuntu. Se comparte con los agentes que consultan la metodología en esa instalación. Evita secretos. Los Jobs que ya entraron en la cola conservan su edición. Si cambia el original, abre **Project OS** para comparar, resolver las diferencias y guardar de nuevo.
-
-Al actualizar una instalación anterior, renueva la [entrada de Browser Chat](adapters/browser-chat.md) conservando tu referencia privada. En proyectos que ya tienen `AGENTS.md`, actualiza solo la [entrada de terminal](adapters/terminal-agent.md) y conserva sus notas. GitHub solo permite recuperar el original oficial.
+Si usaste el antiguo editor, la actualización conserva los archivos privados de `~/.luchtar-methodology` sin aplicarlos, modificarlos ni publicarlos. Guarda una copia privada si necesitas conservarlos. Al actualizar las entradas de [terminal](adapters/terminal-agent.md) y [Browser Chat](adapters/browser-chat.md), conserva las notas del proyecto y la referencia privada de memoria.
 
 ## Proyectos y memoria
 

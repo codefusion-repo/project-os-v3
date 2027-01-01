@@ -228,32 +228,13 @@ def verified_methodology():
     return SOURCE_VERSION, methodology()
 
 
-def methodology_reader():
-    # Like select.py, the reader belongs to the verified kit. A restored Bridge
-    # receipt may select a different revision for the Markdown itself.
-    from types import ModuleType
-
-    installed = project_local.managed_revision(ROOT)
-    if not installed:
-        raise InputError("No se pudo verificar el lector de metodología.")
-    relative = "local-bridge/src/project_os_bridge/methodology_store.py"
-    source = project_local.git_document(ROOT, installed, relative, isolated=True)
-    module = ModuleType("methodology_store")
-    exec(compile(source, relative, "exec"), module.__dict__)
-    return module
-
-
-def effective_methodology():
-    revision, original = verified_methodology()
-    store = methodology_reader()
-    pin = os.environ.get(store.PIN) if "PROJECT_OS_JOB_EVIDENCE" in os.environ else None
-    text, identity = store.effective(original, token=pin)
+def methodology_output():
+    revision, text = verified_methodology()
     header = f"PROJECT_OS.md @ {revision}"
-    if identity:
-        raw = original.encode()
-        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-        header += (f" · original {blob} · local {identity['local_version']}"
-                   f" · sha256 {identity['effective_sha256']}")
+    challenge = os.environ.get("LUCHTAR_READING_CHALLENGE")
+    if challenge and os.environ.get("PROJECT_OS_JOB_EVIDENCE"):
+        agents = load_tool("terminal_agents")
+        header += " · receipt " + agents.reading_receipt(challenge, revision, text)
     return header, text
 
 
@@ -858,12 +839,13 @@ def installed_source(venv):
     check = (
         'import sys; from pathlib import Path; '
         'from project_os_bridge.maintenance_guard import require_no_installation; '
-        'from project_os_bridge.methodology import CANONICAL, checkout, commit, document, installed_receipt; '
+        'from project_os_bridge.methodology import build_context, installed_receipt; '
         'assert Path(sys.prefix) == Path(sys.argv[1]); '
         'require_no_installation(Path(sys.executable)); '
         'kit = Path(sys.prefix).parents[1]; '
-        'receipt = installed_receipt(); checkout(kit, CANONICAL); '
-        'revision = commit(kit, receipt["sha"]); document(kit, CANONICAL, revision, "PROJECT_OS.md"); '
+        'receipt = installed_receipt(); revision = receipt["sha"]; '
+        'context = build_context(kit, revision); '
+        'assert context["complete"] and context["provenance"] == "local_reviewed_installation_git_objects"; '
         'require_no_installation(Path(sys.executable)); '
         'assert receipt == installed_receipt(); print(revision)'
     )
@@ -1051,7 +1033,8 @@ def main(argv=None):
             return show_skills(provider, argv[1:])
         provider.activate_native_paths(ROOT)
         if argv[0] == "delegate":
-            return load_tool("terminal_agents").delegate(argv[1:], provider, project_local, ROOT, revision)
+            return load_tool("terminal_agents").delegate(
+                argv[1:], provider, project_local, ROOT, revision, verified_methodology)
         if argv[0] in ("drive", "resend"):
             module = "drive_delivery" if argv[0] == "drive" else "resend"
             return subprocess.call([*provider.local_source_command(
@@ -1136,13 +1119,7 @@ def main(argv=None):
         if args.methodology:
             if argv != ['--methodology']:
                 parser.error('--methodology se ejecuta sin otras opciones')
-            try:
-                header, text = effective_methodology()
-            except (OSError, ValueError) as exc:
-                if isinstance(exc, (InputError, project_local.ProjectError)):
-                    raise
-                print("No se pudo validar la metodología local. Revisa Project OS en la TUI.", file=sys.stderr)
-                return 1
+            header, text = methodology_output()
             print(header)
             print(text, end='')
             return 0
