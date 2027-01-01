@@ -108,6 +108,12 @@ En **Codex CLI**, **Claude Code** o **Antigravity CLI**, escribe en la terminal 
 
 Comprueba que la carpeta coincida con la que elegiste. Cuando trabajes desde ChatGPT también puedes [consultar el resultado del Job](#job-monitor).
 
+### Metodología oficial
+
+La terminal y Local Bridge leen un único `PROJECT_OS.md` desde la revisión oficial instalada. Consulta `luchtar --methodology` para ver el SHA y el documento. Guarda las indicaciones específicas de cada proyecto en sus notas de `AGENTS.md`.
+
+Si usaste el antiguo editor, la actualización conserva los archivos privados de `~/.luchtar-methodology` sin aplicarlos, modificarlos ni publicarlos. Guarda una copia privada si necesitas conservarlos. Al actualizar las entradas de [terminal](adapters/terminal-agent.md) y [Browser Chat](adapters/browser-chat.md), conserva las notas del proyecto y la referencia privada de memoria.
+
 ## Proyectos y memoria
 
 La **memoria inteligente** permite buscar decisiones por tema y recuperar notas relacionadas entre repositorios. Los agentes comparten las notas guardadas en el proyecto. Las conversaciones siguen separadas.

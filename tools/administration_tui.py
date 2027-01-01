@@ -487,6 +487,7 @@ class Administration:
         self.load_tool = selector.load_tool
         self.local = selector.project_local
         self.memory_command = selector.memory_command
+        self.agent_methodology = selector.verified_methodology
         self.admin_command = getattr(selector, "admin_command", None)
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
@@ -662,9 +663,10 @@ class Administration:
         provider = tools.NATIVE[name]
         try:
             revision = self.local.managed_revision(self.root, clean=True)
-            command = self.agents.interactive(name, tools, self.local, self.root, revision)
+            methodology_revision, _ = self.agent_methodology()
+            command = self.agents.interactive(name, tools, self.local, self.root, revision, methodology_revision)
         except (OSError, ValueError):
-            self.ui.show("Abrir " + name, ["No se pudo verificar Terminal Agent. Revisa la instalación de Luchtar."])
+            self.ui.show("Abrir " + name, ["No se pudo verificar Terminal Agent o Project OS. Revisa la instalación de Luchtar."])
             return
         if not shutil.which(provider["tool"]) and not tools.prepare_native_tool(
                 name, provider, self.ui, run=tools.probe, launch=tools.execute, which=shutil.which):

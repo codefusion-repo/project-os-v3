@@ -12,6 +12,7 @@ from test_administration import selector, setup, tui
 
 
 REVISION = "a" * 40
+DOCUMENT = "# Project OS\n\nMétodo verificado.\n"
 BASE = "b" * 40
 PROJECT = {"project": "Demo", "active": True, "revision": 2, "repositories": ["demo/app"]}
 TASK = {"objective": "Leer A", "constraints": "Solo lectura", "criteria": "Dar la suma", "evidence": "B=273"}
@@ -25,6 +26,8 @@ class Agents(unittest.TestCase):
         self.admin = tui.Administration(selector, setup, ui=self.ui)
         self.admin.project_candidates = Mock(return_value=({}, False))
         self.agents = self.admin.agents
+        self.enterContext(patch.object(self.agents.secrets, "token_hex", return_value="challenge"))
+        self.admin.agent_methodology = Mock(return_value=(REVISION, DOCUMENT))
         self.enterContext(patch.object(self.admin.local, "managed_revision", return_value=REVISION))
         self.document = self.enterContext(patch.object(self.admin.local, "git_document", return_value="Adapter"))
         self.enterContext(patch.object(tui.shutil, "which", return_value="/bin/test"))
@@ -33,6 +36,10 @@ class Agents(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "PATH": "/bin", "OPENAI_API_KEY": "dummy",
                                                 "PROJECT_OS_JOB_EVIDENCE": "test", "LUCHTAR_MEMORY_BINDING": "demo"},
                                      clear=True))
+
+    def completed(self, result, *, text=DOCUMENT, challenge="challenge", status="completed"):
+        receipt = self.agents.reading_receipt(challenge, REVISION, text)
+        return json.dumps(dict(status=status, receipt=receipt, result=result))
 
     def grant(self, tool="claude"):
         self.agents.save_grants(setup, tool, {}, {"Demo": self.agents.project_scope(PROJECT)})
@@ -209,7 +216,7 @@ class Agents(unittest.TestCase):
         local.git_document.return_value = "Adapter"
         return local
 
-    def invoke(self, tool="claude", model="claude-test", task=TASK, local=None, check=None, extra=()):
+    def invoke(self, tool="claude", model="claude-test", task=TASK, local=None, check=None, extra=(), kit=REVISION):
         args = [tool, "--revision", REVISION, "--base", BASE, "--model", model, "--effort", "medium"]
         args.extend(extra)
         if check:
@@ -217,7 +224,8 @@ class Agents(unittest.TestCase):
         self.out, self.err = io.StringIO(), io.StringIO()
         with patch("sys.stdin", io.StringIO(json.dumps(task))), contextlib.redirect_stdout(self.out), \
                 contextlib.redirect_stderr(self.err):
-            return self.agents.delegate(args, setup, local or self.checkout(), self.admin.root, REVISION)
+            return self.agents.delegate(args, setup, local or self.checkout(), self.admin.root, kit,
+                                        self.admin.agent_methodology)
 
     def simulate(self, events, code=0):
         process = Mock(stdin=io.StringIO(), stdout=io.StringIO("".join(json.dumps(e) + "\n" for e in events)))
@@ -241,11 +249,125 @@ class Agents(unittest.TestCase):
 
         self.probe.side_effect = probe
 
+    def test_restored_methodology_uses_its_own_revision_and_the_kit_adapter(self):
+        kit = "c" * 40
+        self.admin.local.managed_revision.return_value = kit
+        self.admin.agent_folder = Mock(return_value=self.home)
+        for name in ("Codex", *setup.TERMINAL_AGENTS):
+            self.admin.open_agent(name)
+            command = self.launch.call_args.args[0]
+            self.assertEqual(command[0], setup.NATIVE[name]["tool"])
+            self.assertIn(REVISION, " ".join(command))
+            self.assertNotIn(kit, " ".join(command))
+            self.document.assert_called_with(self.admin.root, kit, "adapters/terminal-agent.md", isolated=True)
+        self.grant()
+        self.delegation_probes()
+        local = self.checkout()
+        with patch.object(self.agents, "run_agent", return_value=self.completed("DONE")) as run:
+            self.assertEqual(self.invoke(local=local, kit=kit), 0, self.err.getvalue())
+            self.assertIn(REVISION, run.call_args.args[2]["message"]["content"])
+            local.git_document.assert_called_once_with(self.admin.root, kit, "adapters/terminal-agent.md", isolated=True)
+
+    def test_changed_document_or_revision_withholds_result(self):
+        self.grant()
+        for changed in [(REVISION, "Changed"), ("c" * 40, DOCUMENT)]:
+            with self.subTest(changed=changed):
+                self.delegation_probes()
+                self.admin.agent_methodology.return_value = (REVISION, DOCUMENT)
+
+                def switch_document(*args):
+                    self.admin.agent_methodology.return_value = changed
+                    return self.completed("PRIVATE")
+
+                with patch.object(self.agents, "run_agent", side_effect=switch_document):
+                    self.assertEqual(self.invoke(), 1)
+                    self.assertIn("Cambió", self.err.getvalue())
+                    self.assertNotIn("PRIVATE", self.out.getvalue())
+
+    def test_conflict_prevents_launch_checks_and_memory_for_every_agent(self):
+        scope = dict(self.agents.project_scope(PROJECT), operations=["record"], checks=["github-read"])
+        for tool in ("claude", "agy", "codex"):
+            self.agents.save_grants(setup, tool, {}, {"Demo": scope})
+            for stage in ("before", "during", "after_check"):
+                with self.subTest(tool=tool, stage=stage):
+                    def conflict(*args):
+                        self.admin.agent_methodology.side_effect = ValueError("unavailable")
+                        return self.completed("Stopped")
+
+                    def probe(command, **kwargs):
+                        if command == ["luchtar", "memory", "scope"]:
+                            return 0, json.dumps(PROJECT)
+                        self.assertEqual(command[0], "gh")
+                        conflict()
+                        return 0, json.dumps({"nameWithOwner": "demo/app"})
+
+                    self.admin.agent_methodology.side_effect = None
+                    if stage == "before":
+                        conflict()
+                    self.probe.reset_mock()
+                    self.probe.side_effect = probe
+                    with (patch.object(setup, "agent_session", return_value=True),
+                          patch.object(self.agents, "native_request", return_value=([], {})),
+                          patch.object(self.agents, "run_agent", return_value=self.completed("DONE")) as run):
+                        if stage == "during":
+                            run.side_effect = conflict
+                        task = dict(TASK, memory={"summary": "test"})
+                        self.assertEqual(self.invoke(tool, task=task, check="github-read", extra=["--record"]), 1)
+                        self.assertEqual(run.call_count, int(stage != "before"))
+                        checks = [c for c in self.probe.call_args_list if c.args[0][0] == "gh"]
+                        self.assertEqual(len(checks), int(stage == "after_check"))
+                        self.assertNotIn('"result"', self.out.getvalue())
+                        self.assertIn("metodología", self.err.getvalue())
+
+    def test_only_matching_selector_read_can_confirm_the_job(self):
+        with patch.object(selector, "verified_methodology", return_value=(REVISION, DOCUMENT)):
+            ordinary, _ = selector.methodology_output()
+            with patch.dict(os.environ, LUCHTAR_READING_CHALLENGE="challenge"):
+                header, text = selector.methodology_output()
+                del os.environ["PROJECT_OS_JOB_EVIDENCE"]
+                self.assertEqual(selector.methodology_output(), (ordinary, DOCUMENT))
+        self.assertEqual(ordinary, f"PROJECT_OS.md @ {REVISION}")
+        self.assertEqual(text, DOCUMENT)
+        self.assertTrue(header.startswith(ordinary + " · receipt "))
+        receipt = header.split(" · receipt ")[1]
+        response = json.dumps(dict(status="completed", receipt=receipt, result="OK"))
+        verify = self.agents.completed_result
+        self.assertEqual(verify(response, receipt), "OK")
+        for revision, body in (("c" * 40, DOCUMENT), (REVISION, DOCUMENT.rstrip())):
+            with self.assertRaises(self.agents.DelegationError):
+                verify(response, self.agents.reading_receipt("challenge", revision, body))
+
+    def test_stop_or_missing_client_receipt_never_triggers_checks_or_memory(self):
+        scope = dict(self.agents.project_scope(PROJECT), operations=["record"], checks=["github-read"])
+        for tool in ("claude", "agy", "codex"):
+            self.agents.save_grants(setup, tool, {}, {"Demo": scope})
+            ambiguous = '{"status":"stopped",' + self.completed("PRIVATE")[1:]
+            for response in ("Me detuve", "{}", ambiguous, self.completed("PRIVATE", status="stopped"),
+                             self.completed("PRIVATE", challenge="previous"),
+                             self.completed("PRIVATE", text="another document"),
+                             self.completed(" "), '{"status":"completed","result":"PRIVATE"}',
+                             '{"status":"stopped","receipt":"other","result":"PRIVATE"}',
+                             '{"status":"completed","receipt":"other","result":"PRIVATE"}'):
+                with self.subTest(tool=tool, response=response):
+                    self.probe.reset_mock()
+                    self.delegation_probes((0, '{"nameWithOwner":"demo/app"}'), (0, '{"version":2}'))
+                    with (patch.object(setup, "agent_session", return_value=True),
+                          patch.object(self.agents, "native_request", return_value=([], {})),
+                          patch.object(self.agents, "run_agent", return_value=response) as run):
+                        task = dict(TASK, memory={"summary": "test"})
+                        code = self.invoke(tool, task=task, check="github-read", extra=["--record"])
+                        run.assert_called_once()
+                        self.assertEqual(code, 1)
+                        self.assertNotIn("PRIVATE", self.out.getvalue())
+                        self.assertNotIn("memory_version", self.out.getvalue())
+                        for call in self.probe.call_args_list:
+                            self.assertEqual(call.args[0], ["luchtar", "memory", "scope"])
+
     def test_codex_uses_catalog_session_and_explicit_sandbox(self):
         self.grant("codex")
         catalog = [{"slug": "gpt-demo", "supported_reasoning_levels": [{"effort": "medium"}]}]
         self.delegation_probes((0, ""), (0, json.dumps(catalog)))
-        with patch.object(self.agents, "run_codex", return_value="DONE") as run:
+        with patch.object(self.agents, "run_codex", return_value=self.completed("DONE")) as run:
             self.assertEqual(self.invoke("codex", "gpt-demo"), 0, self.err.getvalue())
             _, command, prompt, env = run.call_args.args
             self.assertEqual(command[:2], ["codex", "exec"])
@@ -291,7 +413,7 @@ class Agents(unittest.TestCase):
                  "checks": ["github-read"]}
         self.agents.save_grants(setup, "claude", {}, {"Demo": grant})
         note = {"summary": "OPERATOR_ONLY", "expected_version": 1, "request_key": "two"}
-        with patch.object(self.agents, "run_agent", return_value="DONE") as run:
+        with patch.object(self.agents, "run_agent", return_value=self.completed("DONE")) as run:
             for result in ("other/app", "demo/app"):
                 self.delegation_probes((0, json.dumps({"nameWithOwner": result})), (0, '{"version":2}'))
                 code = self.invoke(task={**TASK, "memory": note}, extra=["--edit", "--record"], check="github-read")
@@ -327,7 +449,7 @@ class Agents(unittest.TestCase):
         self.delegation_probes()
         init = {"type": "system", "subtype": "init", "cwd": str(Path.cwd()), "model": "claude-test",
                 "permissionMode": "default"}
-        result = {"type": "result", "subtype": "success", "is_error": False, "result": "914"}
+        result = {"type": "result", "subtype": "success", "is_error": False, "result": self.completed("914")}
         popen, process = self.simulate([init, {"type": "assistant", "message": {"model": "claude-test"}}, result])
         self.assertEqual(self.invoke(), 0, self.err.getvalue())
         command = popen.call_args.args[0]
@@ -349,7 +471,7 @@ class Agents(unittest.TestCase):
         self.grant()
         scope = self.agents.project_scope(PROJECT)
         self.probe.return_value = (0, json.dumps(PROJECT))
-        with patch.object(self.agents, "run_agent", return_value="PRIVATE") as native, \
+        with patch.object(self.agents, "run_agent", return_value=self.completed("PRIVATE")) as native, \
                 patch.object(self.agents.subprocess, "run") as run:
             self.assertEqual(self.invoke(check="python-tests"), 1)
             native.assert_not_called()
@@ -370,7 +492,7 @@ class Agents(unittest.TestCase):
         self.agents.save_grants(setup, "claude", {}, {"Demo": grant})
         tests = self.home / "tests"
         tests.mkdir()
-        with contextlib.chdir(self.home), patch.object(self.agents, "run_agent", return_value="DONE"):
+        with contextlib.chdir(self.home), patch.object(self.agents, "run_agent", return_value=self.completed("DONE")):
             for code in (0, 1):
                 (tests / "test_example.py").write_text(
                     "import os, unittest\nclass Example(unittest.TestCase):\n"
@@ -394,7 +516,7 @@ class Agents(unittest.TestCase):
         for check in (None, "npm-test"):
             self.agents.save_grants(setup, "claude", {}, {"Demo": scope})
             self.delegation_probes()
-            with patch.object(self.agents, "run_agent", return_value="PRIVATE") as native, \
+            with patch.object(self.agents, "run_agent", return_value=self.completed("PRIVATE")) as native, \
                     patch.object(self.agents.subprocess, "run") as run:
                 run.return_value.returncode = 0
                 last_step = run if check else native
@@ -409,7 +531,7 @@ class Agents(unittest.TestCase):
         self.probe.side_effect = [(0, json.dumps(PROJECT)), (0, ""), (0, json.dumps(PROJECT)),
                                        (0, json.dumps(dict(PROJECT, revision=3)))]
         with patch.object(self.agents, "native_request", return_value=([], {})), \
-                patch.object(self.agents, "run_agent", return_value="PRIVATE"), \
+                patch.object(self.agents, "run_agent", return_value=self.completed("PRIVATE")), \
                 patch.object(self.agents.subprocess, "run") as run:
             self.assertEqual(self.invoke("agy", "gemini-test-medium", check="npm-test"), 1)
             run.assert_not_called()
@@ -455,7 +577,7 @@ class Agents(unittest.TestCase):
         self.agents.save_grants(setup, tool, self.agents.grants(setup, tool), {"Demo": grant})
         self.probe.side_effect = probe
         with patch.object(self.agents, "native_request", return_value=([], {})) as prepare, \
-                patch.object(self.agents, "run_agent", return_value="PRIVATE") as native, \
+                patch.object(self.agents, "run_agent", return_value=self.completed("PRIVATE")) as native, \
                 patch.object(self.agents.subprocess, "run", return_value=Mock(returncode=0)) as check:
             if phase != "stable":
                 {"prepare": prepare, "inference": native, "last_check": check}[phase].side_effect = change
@@ -472,7 +594,7 @@ class Agents(unittest.TestCase):
 
         def change(*args):
             local.github_origin.return_value = "demo/other"
-            return "PRIVATE"
+            return self.completed("PRIVATE")
 
         self.delegation_probes(project=project)
         with patch.object(self.agents, "run_agent", side_effect=change) as native:
@@ -542,7 +664,7 @@ class Agents(unittest.TestCase):
         for success in (True, False):
             self.delegation_probes((0, ""), (0, model),
                                    (0, '{"status":"SUCCESS","num_turns":0,"command":{"data":{"current":"medium"}}}'))
-            last = {"status": "SUCCESS", "response": "914"} if success else {"status": "ERROR", "error": "quota"}
+            last = {"status": "SUCCESS", "response": self.completed("914")} if success else {"status": "ERROR", "error": "quota"}
             popen, process = self.simulate([init, {"event": "result", "result": last}])
             self.assertEqual(self.invoke("agy", model), 0 if success else 1, self.err.getvalue())
             self.assertEqual(popen.call_args.args[0][0], "agy")

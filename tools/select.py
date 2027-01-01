@@ -223,6 +223,21 @@ def methodology():
     return text
 
 
+def verified_methodology():
+    choose_sources()
+    return SOURCE_VERSION, methodology()
+
+
+def methodology_output():
+    revision, text = verified_methodology()
+    header = f"PROJECT_OS.md @ {revision}"
+    challenge = os.environ.get("LUCHTAR_READING_CHALLENGE")
+    if challenge and os.environ.get("PROJECT_OS_JOB_EVIDENCE"):
+        agents = load_tool("terminal_agents")
+        header += " · receipt " + agents.reading_receipt(challenge, revision, text)
+    return header, text
+
+
 def local_methodology_changed():
     if not SOURCE_VERSION:
         return False
@@ -824,12 +839,13 @@ def installed_source(venv):
     check = (
         'import sys; from pathlib import Path; '
         'from project_os_bridge.maintenance_guard import require_no_installation; '
-        'from project_os_bridge.methodology import CANONICAL, checkout, commit, document, installed_receipt; '
+        'from project_os_bridge.methodology import build_context, installed_receipt; '
         'assert Path(sys.prefix) == Path(sys.argv[1]); '
         'require_no_installation(Path(sys.executable)); '
         'kit = Path(sys.prefix).parents[1]; '
-        'receipt = installed_receipt(); checkout(kit, CANONICAL); '
-        'revision = commit(kit, receipt["sha"]); document(kit, CANONICAL, revision, "PROJECT_OS.md"); '
+        'receipt = installed_receipt(); revision = receipt["sha"]; '
+        'context = build_context(kit, revision); '
+        'assert context["complete"] and context["provenance"] == "local_reviewed_installation_git_objects"; '
         'require_no_installation(Path(sys.executable)); '
         'assert receipt == installed_receipt(); print(revision)'
     )
@@ -1017,7 +1033,8 @@ def main(argv=None):
             return show_skills(provider, argv[1:])
         provider.activate_native_paths(ROOT)
         if argv[0] == "delegate":
-            return load_tool("terminal_agents").delegate(argv[1:], provider, project_local, ROOT, revision)
+            return load_tool("terminal_agents").delegate(
+                argv[1:], provider, project_local, ROOT, revision, verified_methodology)
         if argv[0] in ("drive", "resend"):
             module = "drive_delivery" if argv[0] == "drive" else "resend"
             return subprocess.call([*provider.local_source_command(
@@ -1102,9 +1119,8 @@ def main(argv=None):
         if args.methodology:
             if argv != ['--methodology']:
                 parser.error('--methodology se ejecuta sin otras opciones')
-            choose_sources()
-            text = methodology()
-            print(f'PROJECT_OS.md @ {SOURCE_VERSION}')
+            header, text = methodology_output()
+            print(header)
             print(text, end='')
             return 0
         if args.providers:

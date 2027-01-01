@@ -125,7 +125,8 @@ class MethodologyTests(unittest.TestCase):
         tools = self.kit / "tools"
         tools.mkdir()
         source = Path(__file__).resolve().parents[2] / "tools"
-        for name in ("select.py", "project_local.py"):
+        shutil.copyfile(source.parent / ".gitignore", self.kit / ".gitignore")
+        for name in ("select.py", "project_local.py", "terminal_agents.py"):
             shutil.copyfile(source / name, tools / name)
         relative = Path("local-bridge/src/project_os_bridge/distribution.py")
         (self.kit / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +168,11 @@ class MethodologyTests(unittest.TestCase):
         self.assertNotEqual(invoke(*common).returncode, 0)
         receipt.touch(mode=0o600)
 
+        # A retired installation may have left a private archive, even a broken one.
+        archive = self.root / ".luchtar-methodology"
+        archive.mkdir(mode=0o700)
+        pointer = archive / "current"
+        pointer.write_bytes(b"invalid legacy pointer")
         for revision in (newer, self.base):
             with self.subTest(receipt=revision):
                 receipt.write_text(json.dumps({"sha": revision, "wheel_sha256": "a" * 64}))
@@ -182,11 +188,30 @@ class MethodologyTests(unittest.TestCase):
                         terminal = invoke("--methodology")
                         self.assertEqual(terminal.returncode, 0, terminal.stderr)
                         self.assertEqual(terminal.stdout, f"PROJECT_OS.md @ {revision}\n" + document["content"])
+                with patch.dict(os.environ, PROJECT_OS_JOB_EVIDENCE="test", LUCHTAR_READING_CHALLENGE="trial"):
+                    delegated = invoke("--methodology")
+                    self.assertEqual(delegated.returncode, 0, delegated.stderr)
+                    header, body = delegated.stdout.split("\n", 1)
+                    self.assertRegex(header, rf"^PROJECT_OS.md @ {revision} · receipt [0-9a-f]{{32}}$")
+                    self.assertEqual(body, document["content"])
+                self.assertEqual(list(archive.iterdir()), [pointer])
+                self.assertEqual(pointer.read_bytes(), b"invalid legacy pointer")
                 adopt = invoke("--adopt", "--repo", "example/demo", "--target-version", revision)
                 self.assertEqual(adopt.returncode, 0, adopt.stderr)
                 self.assertNotEqual(invoke("--adopt", "--target-version", "0" * 40).returncode, 0)
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), newer)
         self.assertIn("Versión de Project OS:** " + newer, invoke(*common, "--kit-base", newer).stdout)
+        # A rollback can leave an older Bridge serving a different source.
+        reader = package / "methodology.py"
+        previous = reader.read_bytes()
+        with reader.open("a") as stream:
+            stream.write('\ndef build_context(*args):\n    return {"complete": True, "provenance": "other"}\n')
+        try:
+            mismatch = invoke("--methodology")
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertEqual(mismatch.stdout, "")
+        finally:
+            reader.write_bytes(previous)
         receipt.write_text('{"invalid":true}')
         for args in (common, ["--list"], ["--adopt"]):
             result = invoke(*args)

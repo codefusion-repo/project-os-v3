@@ -106,6 +106,12 @@ El agente recibe una suma de dos números aleatorios en un archivo temporal del 
 
 La suite automática usa eventos simulados. Ejecuta `python3 -m unittest discover -s tests -p test_smoke_delegation.py` sin sesiones ni gasto.
 
+### Lectura oficial y finalización de delegaciones
+
+1. Usa un usuario de ensayo con archivos privados de una versión anterior. Compara el contenido de `methodology_context()` y la salida de `luchtar --methodology` sin su primera línea con el blob de `PROJECT_OS.md` de la revisión instalada. Comprueba que los archivos anteriores permanezcan intactos.
+2. Comprueba la lectura tras restaurar un Bridge compatible de otra revisión. Verifica que se seleccione el adaptador del kit y el original de la revisión del Bridge. Una procedencia distinta debe detener la lectura en la CLI.
+3. Simula una parada, una respuesta con campos repetidos y un comprobante de otra ejecución o contenido. Verifica en las tres CLI que el proceso falle antes de las comprobaciones y la escritura de memoria. En el caso positivo verifica que solo se entregue el resultado esperado.
+
 ### Ventana Android instalada
 
 1. Usa el [procedimiento del auxiliar](../README.md#preparar-un-dispositivo) en un dispositivo de pruebas autorizado. Verifica el permiso, la versión, el origen, la actividad exacta y el número de APK. Conserva esos datos para compararlos al terminar.

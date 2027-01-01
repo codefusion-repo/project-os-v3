@@ -2654,6 +2654,7 @@ class OpenCodex(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.object(Path, "home", return_value=self.home))
         self.admin.project_candidates = Mock(return_value=({}, False))
+        self.admin.agent_methodology = Mock(return_value=("a" * 40, "Official text"))
         self.adapter = (self.admin.root / "adapters/terminal-agent.md").read_text()
         self.revision = self.enterContext(patch.object(self.admin.local, "managed_revision", return_value="a" * 40))
         self.document = self.enterContext(patch.object(self.admin.local, "git_document", return_value=self.adapter))
@@ -2698,10 +2699,11 @@ class OpenCodex(unittest.TestCase):
         prepare.assert_not_called()
         self.launch.assert_called_once()
         args, kwargs = self.launch.call_args
+        context = self.admin.agents.instructions(self.adapter, "a" * 40)
         self.assertEqual(args, (["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
                                  "-c", 'approvals_reviewer="user"',
                                  "-c", "sandbox_workspace_write.network_access=true",
-                                 "-c", "developer_instructions=" + json.dumps(self.adapter, ensure_ascii=False),
+                                 "-c", "developer_instructions=" + json.dumps(context, ensure_ascii=False),
                                  "-c", "sandbox_workspace_write.writable_roots=" + json.dumps([str(gcloud)])],))
         self.document.assert_called_once_with(self.admin.root, "a" * 40, "adapters/terminal-agent.md", isolated=True)
         self.assertFalse((self.home / "MiProyecto" / "AGENTS.md").exists())
