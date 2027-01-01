@@ -7,11 +7,10 @@ import sys
 from pathlib import Path
 
 from .maintenance import receipt
-from . import methodology_store
 
 CANONICAL = "codefusion-repo/project-os-v3"
 SHA = re.compile(r"[0-9a-f]{40}")
-MAX_DOCUMENT = methodology_store.LIMIT
+MAX_DOCUMENT = 64 * 1024
 MAX_RESPONSE = 384 * 1024
 
 
@@ -78,11 +77,6 @@ def build_context(kit, installed, *, expected_revision=None):
               "installed_revision": installed,
               "documents": [document(kit, CANONICAL, installed, "PROJECT_OS.md")],
               "provenance": "local_reviewed_installation_git_objects"}
-    item = result["documents"][0]
-    text, identity = methodology_store.effective(item["content"])
-    if identity:
-        item.update(identity, content=text, official_blob_sha=item.pop("blob_sha"))
-        result["provenance"] = "local_customization_over_verified_git_blob"
     if len(json.dumps(result, ensure_ascii=True).encode("ascii")) > MAX_RESPONSE:
         raise ValueError("METHODOLOGY_LIMIT")
     return result

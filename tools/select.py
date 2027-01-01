@@ -223,40 +223,6 @@ def methodology():
     return text
 
 
-def verified_methodology():
-    choose_sources()
-    return SOURCE_VERSION, methodology()
-
-
-def methodology_reader():
-    # Like select.py, the reader belongs to the verified kit. A restored Bridge
-    # receipt may select a different revision for the Markdown itself.
-    from types import ModuleType
-
-    installed = project_local.managed_revision(ROOT)
-    if not installed:
-        raise InputError("No se pudo verificar el lector de metodología.")
-    relative = "local-bridge/src/project_os_bridge/methodology_store.py"
-    source = project_local.git_document(ROOT, installed, relative, isolated=True)
-    module = ModuleType("methodology_store")
-    exec(compile(source, relative, "exec"), module.__dict__)
-    return module
-
-
-def effective_methodology():
-    revision, original = verified_methodology()
-    store = methodology_reader()
-    pin = os.environ.get(store.PIN) if "PROJECT_OS_JOB_EVIDENCE" in os.environ else None
-    text, identity = store.effective(original, token=pin)
-    header = f"PROJECT_OS.md @ {revision}"
-    if identity:
-        raw = original.encode()
-        blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-        header += (f" · original {blob} · local {identity['local_version']}"
-                   f" · sha256 {identity['effective_sha256']}")
-    return header, text
-
-
 def local_methodology_changed():
     if not SOURCE_VERSION:
         return False
@@ -1136,14 +1102,9 @@ def main(argv=None):
         if args.methodology:
             if argv != ['--methodology']:
                 parser.error('--methodology se ejecuta sin otras opciones')
-            try:
-                header, text = effective_methodology()
-            except (OSError, ValueError) as exc:
-                if isinstance(exc, (InputError, project_local.ProjectError)):
-                    raise
-                print("No se pudo validar la metodología local. Revisa Project OS en la TUI.", file=sys.stderr)
-                return 1
-            print(header)
+            choose_sources()
+            text = methodology()
+            print(f'PROJECT_OS.md @ {SOURCE_VERSION}')
             print(text, end='')
             return 0
         if args.providers:

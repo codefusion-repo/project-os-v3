@@ -107,12 +107,6 @@ La autorización local admite una identidad WorkOS. Solo la revocación global c
 - Los bytes circulan en memoria y en la respuesta MCP. El canal no guarda imágenes en la cola, stdout, stderr ni artefactos. Clientes, scripts o servicios externos pueden retener lo recibido. Evita información personal y excluye notificaciones y superficies protegidas. El productor debe detenerse si falla una comprobación. Un PNG no acredita por sí mismo origen, identidad del dispositivo ni efecto del gesto.
 - El canal aporta transporte. El adaptador del proyecto sigue siendo responsable de aislar app, perfil y destino, verificar el foco al capturar y al ejecutar cada acción y respetar el consentimiento y los controles del sistema. El modo de ventana instalada requiere autorización explícita y conserva el aislamiento ADB.
 
-## Metodología privada
-
-El editor escribe en `~/.luchtar-methodology`, fuera del árbol Git. El directorio es privado (0700). Las ediciones (0600) conservan la base y los cambios para poder restaurar elementos. El puntero `current` cambia por reemplazo atómico bajo bloqueo tras validar la versión abierta y la revisión instalada. Un SHA-256 permite detectar alteraciones del archivo respecto del puntero. No autentica a un usuario capaz de sustituir ambos ni controla los permisos de ejecución.
-
-La cola almacena solo el identificador de la edición y lo entrega al proceso en `LUCHTAR_METHODOLOGY_VERSION`. Conserva el directorio completo mientras puedan existir Jobs que lo necesiten. Restaurar el original conserva las versiones privadas anteriores. Ante corrupción o permisos incorrectos, detén las ediciones, conserva una copia privada y recupera el directorio completo desde un respaldo propio verificado. Nunca incluyas estos archivos en Git, incidencias, informes o mensajes. El texto efectivo puede llegar al proveedor del agente, igual que las demás instrucciones de la sesión.
-
 ## Memoria del operador
 
 La memoria se separa por operador autenticado y proyecto. Todos los repositorios del proyecto comparten el mismo historial. El túnel y el complemento pueden atender todos los proyectos. Solo el operador local puede administrar el registro. La primera lectura exige la referencia privada del proyecto. El Bridge comprueba su pertenencia al operador y fija el destino de forma atómica para la conversación. Ante una renovación OAuth se requiere repetir la lectura con la misma referencia. Una nueva referencia de otro proyecto nunca cambia un destino ya fijado.
