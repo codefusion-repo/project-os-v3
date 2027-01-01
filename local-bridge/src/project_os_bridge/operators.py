@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 
 from .maintenance import private_bytes, read_json, save
-from .workos_auth import validate_issuer, validate_subject
 
 PREFIX = "op_"
 PROFILE = "service/operators.json"
@@ -20,6 +19,9 @@ RESTRICTED_TOOLS = frozenset({
 
 
 def _key(issuer, subject):
+    # The local launcher, recovery and memory CLI also import this module
+    # before the optional Bridge wheel (and its OAuth dependencies) exists.
+    from .workos_auth import validate_issuer, validate_subject
     pair = validate_issuer(issuer) + "\0" + validate_subject(subject)
     return PREFIX + hashlib.sha256(pair.encode("ascii")).hexdigest()
 

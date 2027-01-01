@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dedicated, disposable GitHub Actions VM only. No login, deployment or network setup.
+# Dedicated, disposable GitHub Actions VM only. No login, deployment or host network changes.
 set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin GIT_ALLOW_PROTOCOL=file
@@ -29,56 +29,70 @@ if compgen -G '/etc/systemd/system/luchtar-op-*' >/dev/null || compgen -G '/run/
     exit 1
 fi
 git cat-file blob "$GITHUB_SHA:$source_file" | cmp -s - "$source_file"
-user=lu_$(/usr/bin/python3 -I -B -c 'import secrets; print(secrets.token_hex(10))')
-project=$HOME/luchtar-isolation-test-${user:3:16}
-for database in passwd group; do
-    rc=0
-    getent "$database" "$user" >/dev/null || rc=$?
-    [[ $rc == 2 ]]
-done
-
-# Only the lab root gets an ACL. Never grant traversal of the runner's HOME.
-mkdir -m 0700 -- "$project"
-mkdir -m 0700 -- "$project/.git"
-printf '%s\n' "$user" > "$project/.git/luchtar-isolation-lab"
+python="${RUNNER_TEMP:?}/operator/bin/python"
+[[ -x $python ]]
+export PYTHONPATH=local-bridge/src:local-bridge/tests
+actors=$("$python" -P -B -c 'from test_multi_queue import accounts; print(*accounts(), sep="\n")')
+mapfile -t users <<< "$actors"
+[[ ${#users[@]} == 2 && ${users[0]} != "${users[1]}" ]]
 sudo -n /usr/bin/install -D -o root -g root -m 0644 -- "$source_file" "$program"
 git cat-file blob "$GITHUB_SHA:$source_file" | cmp -s - "$program"
-created=$(sudo -n /usr/bin/env -i PATH="$PATH" /usr/bin/python3 -I -B "$program" prepare \
-            "$user" "$project" --bridge-user runner)
-mapfile -t files <<< "$created"
-[[ ${#files[@]} == 2 && ${files[0]} =~ ^(luchtar-op-[0-9a-f]{32})@\.service$ ]]
-name=${BASH_REMATCH[1]}
-[[ ${files[1]} == "$name.socket" ]]
-setfacl -m "u:$user:rwx" -- "$project"
-systemd-analyze verify --man=no "/etc/systemd/system/$name@.service" "/etc/systemd/system/$name.socket"
+names=()
+for user in "${users[@]}"; do
+    [[ $user =~ ^lu_[0-9a-f]{20}$ ]]
+    project=$HOME/luchtar-isolation-test-${user:3:16}
+    for database in passwd group; do
+        rc=0
+        getent "$database" "$user" >/dev/null || rc=$?
+        [[ $rc == 2 ]]
+    done
 
-# Do not enable a boot-time listener. The VM discards the account, its
-# dedicated home, the test project and the unused unit files after this job.
+    # Only the lab root gets an ACL. Never grant traversal of the runner's HOME.
+    mkdir -m 0700 -- "$project"
+    mkdir -m 0700 -- "$project/.git"
+    printf '%s\n' "$user" > "$project/.git/luchtar-isolation-lab"
+    created=$(sudo -n /usr/bin/env -i PATH="$PATH" /usr/bin/python3 -I -B "$program" prepare \
+                "$user" "$project" --bridge-user runner)
+    mapfile -t files <<< "$created"
+    [[ ${#files[@]} == 2 && ${files[0]} =~ ^(luchtar-op-[0-9a-f]{32})@\.service$ ]]
+    name=${BASH_REMATCH[1]}
+    [[ ${files[1]} == "$name.socket" ]]
+    setfacl -m "u:$user:rwx" -- "$project"
+    systemd-analyze verify --man=no "/etc/systemd/system/$name@.service" "/etc/systemd/system/$name.socket"
+    names+=("$name")
+done
+
+# The runner discards both accounts and the private test data after this job.
 stop_fixture() {
     local rc=$?
-    if (( rc != 0 )); then
-        sudo -n /usr/bin/journalctl --sync
-        sudo -n /usr/bin/journalctl --no-pager -b -u "$name@*.service" -o cat -n 25 |
-            grep -Ei 'ISOLATION_STOP|fail|mount|denied|namespace|error|status=|not permitted|directory' |
-            cut -c 1-240 || true
-    fi
-    systemctl show --no-pager -p Id,ActiveState,SubState,Result,NAccepted,NConnections,ExecMainStatus \
-        "$name.socket" "$name@*.service" || true
-    sudo -n /usr/bin/systemctl stop "$name.socket" || rc=1
+    for name in "${names[@]}"; do
+        if (( rc != 0 )); then
+            sudo -n /usr/bin/journalctl --sync
+            sudo -n /usr/bin/journalctl --no-pager -b -u "$name@*.service" -o cat -n 25 |
+                grep -Ei 'ISOLATION_STOP|fail|mount|denied|namespace|error|status=|not permitted|directory' |
+                cut -c 1-240 || true
+        fi
+        systemctl show --no-pager -p Id,ActiveState,SubState,Result,NAccepted,NConnections,ExecMainStatus \
+            "$name.socket" "$name@*.service" || true
+        sudo -n /usr/bin/systemctl stop "$name.socket" || rc=1
+    done
     exit "$rc"
 }
 sudo -n /usr/bin/systemctl daemon-reload
 trap stop_fixture EXIT
-sudo -n /usr/bin/systemctl start "$name.socket"
-systemctl is-active --quiet "$name.socket"
-env -i PATH="$PATH" HOME="$HOME" PYTHONPATH=local-bridge/src \
-    LUCHTAR_TEST_USER="$user" LUCHTAR_TEST_PROJECT="$project" /usr/bin/python3 -P -s -B - <<'PY'
+for name in "${names[@]}"; do
+    sudo -n /usr/bin/systemctl start "$name.socket"
+    systemctl is-active --quiet "$name.socket"
+done
+env -i PATH="$PATH" HOME="$HOME" PYTHONPATH="$PYTHONPATH" LUCHTAR_TEST_PAIR=1 \
+    LUCHTAR_TEST_USER="$user" LUCHTAR_TEST_PROJECT="$project" "$python" -P -s -B - <<'PY'
 import sys
 import unittest
-sys.path.insert(0, "local-bridge/tests")
 from test_multi_isolation import LiveOperator
+from test_multi_queue import LiveQueue
 
-suite = unittest.defaultTestLoader.loadTestsFromTestCase(LiveOperator)
+suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
+                           for case in (LiveOperator, LiveQueue))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
-sys.exit(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != 2)
+sys.exit(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != 3)
 PY

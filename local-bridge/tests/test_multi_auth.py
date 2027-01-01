@@ -36,7 +36,7 @@ PORTS = dict(zip(IDENTITIES, range(8765, 8765 + len(IDENTITIES)), strict=True))
 
 
 class AuthFixture(unittest.TestCase):
-    restrict_beta = False
+    restricted_users = ()
 
     @classmethod
     def setUpClass(cls):
@@ -57,7 +57,7 @@ class AuthFixture(unittest.TestCase):
         extra[SHARED] = "synthetic-legacy-key"
         save(self.registry, extra)
         for issuer, subject in set(IDENTITIES.values()) - {(FIRST, A)}:
-            operators.configure(self.root, issuer, subject, restricted=self.restrict_beta and subject == B)
+            operators.configure(self.root, issuer, subject, restricted=subject in self.restricted_users)
         (self.state / BROWSER_ACCESS).touch(mode=0o600)
         save(self.state / TUNNEL_CONTROLS, {url: dict(name="", enabled=True, browser=True) for url in IDENTITIES})
 
@@ -82,6 +82,21 @@ class AuthFixture(unittest.TestCase):
     def client(self):
         listeners = {port: url for url, port in PORTS.items() if url != PRIMARY}
         return TestClient(build_http_app(self.verifier, self.jobs, listeners=listeners))
+
+    def call(self, client, url, tool, *, errors=(), status=200, **arguments):
+        params = {"name": tool, "arguments": arguments, "_meta": {"openai/session": "fixture"}}
+        reply = client.post(f"https://127.0.0.1:{PORTS[url]}/mcp", headers=self.headers(url),
+                            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+        self.assertEqual(reply.status_code, status)
+        if status != 200:
+            return
+        result = reply.json()["result"]
+        self.assertEqual(bool(result.get("isError")), bool(errors), result)
+        content = result["content"][0]["text"]
+        if errors:
+            self.assertTrue(any(code in content for code in errors), content)
+            return
+        return json.loads(content)
 
 
 class MultiAuthTests(AuthFixture):
@@ -173,22 +188,7 @@ class MultiAuthTests(AuthFixture):
 
 
 class RestrictedAuthTests(AuthFixture):
-    restrict_beta = True
-
-    def call(self, client, url, tool, *, errors=(), status=200, **arguments):
-        params = {"name": tool, "arguments": arguments, "_meta": {"openai/session": "fixture"}}
-        reply = client.post(f"https://127.0.0.1:{PORTS[url]}/mcp", headers=self.headers(url),
-                            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
-        self.assertEqual(reply.status_code, status)
-        if status != 200:
-            return
-        result = reply.json()["result"]
-        self.assertEqual(bool(result.get("isError")), bool(errors), result)
-        content = result["content"][0]["text"]
-        if errors:
-            self.assertTrue(any(code in content for code in errors), content)
-            return
-        return json.loads(content)
+    restricted_users = (B,)
 
     def test_aliases_enforce_the_same_tool_grants_and_revocation(self):
         with self.jobs.transaction() as db:
