@@ -267,7 +267,7 @@ TemporaryFileSystem=/tmp:mode=1777,size=256M,noexec,nosuid,nodev
 InaccessiblePaths=-+/proc -+/sys -+/run -+/usr/lib/wsl
 InaccessiblePaths=-+/project/.git -+/project/.project-os -+/project/.luchtar -+/project/.ssh
 InaccessiblePaths=-+/project/.env -+/project/.env.local -+/project/.git-credentials
-NoExecPaths=+/project +/home/{user} +/tmp
+NoExecPaths=+/project +/home/{user}
 ExecStart=/usr/bin/python3 -I -B /operator.py serve {user} {binding[0]} {binding[1]}
 StandardInput=socket
 StandardOutput=null

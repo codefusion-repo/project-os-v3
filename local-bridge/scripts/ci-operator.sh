@@ -56,9 +56,12 @@ systemd-analyze verify --man=no "/etc/systemd/system/$name@.service" "/etc/syste
 # dedicated home, the test project and the unused unit files after this job.
 stop_fixture() {
     local rc=$?
-    sudo -n /usr/bin/journalctl --no-pager -b -u "$name@*.service" -o cat |
-        grep -E '^(ISOLATION_STOP [0-9]+ [0-9]+|.*(Failed at step|Failed to set up|code=exited|Failed to execute|status=[0-9]+/))' |
-        tail -n 16 || true
+    if (( rc != 0 )); then
+        sudo -n /usr/bin/journalctl --sync
+        sudo -n /usr/bin/journalctl --no-pager -b -u "$name@*.service" -o cat -n 25 |
+            grep -Ei 'ISOLATION_STOP|fail|mount|denied|namespace|error|status=|not permitted|directory' |
+            cut -c 1-240 || true
+    fi
     systemctl show --no-pager -p Id,ActiveState,SubState,Result,NAccepted,NConnections,ExecMainStatus \
         "$name.socket" "$name@*.service" || true
     sudo -n /usr/bin/systemctl stop "$name.socket" || rc=1
