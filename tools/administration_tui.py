@@ -71,7 +71,7 @@ def bridge_events(instance, refresh):
     import struct
 
     loop = asyncio.get_running_loop()
-    names = {b"tunnel-controls.json", b"tunnel-status.json", b"tunnels.json", b"runtime-key",
+    names = {b"tunnel-controls.json", b"tunnel-status.json", b"tunnels.json", b"runtime-key", b"operators.json",
              b"allow-browser", b"allow-remote-maintenance", b"active.json"}
     header = struct.Struct("iIII")
 
@@ -1797,7 +1797,7 @@ class Administration:
         if target is not None:
             if not rows or target not in rows:
                 return ["Túnel sin confirmar. Vuelve a la lista."], [back]
-            info = [self.tunnel_label(target, rows[target]), info[0]]
+            info = [self.tunnel_label(target, rows[target]), info[0], *self.tunnel_access(rows[target])]
             options = [("verify-tunnel", "Verificar"), *self.tunnel_controls(status, [rows[target]]),
                        ("diagnose-tunnel", "Diagnóstico del túnel"), ("manage-tunnel", "Opciones avanzadas")]
         elif advanced:
@@ -1958,6 +1958,29 @@ class Administration:
                  "failed": "En ejecución · Falló la verificación HTTPS"}.get(row["state"], "Sin confirmar")
         return label + " · " + state + (" · Browser autorizado" if row["browser"] else " · Browser sin acceso")
 
+    @staticmethod
+    def tunnel_access(row):
+        if "configured" not in row:
+            return []  # Retained runtime.
+        kind = "configurable" if row["configured"] else "principal"
+        lines = [f"Identidad {kind} · {row['issuer']} · {row['subject']}"]
+        operator = row["operator"]
+        if operator and operator["revoked"]:
+            lines.append("Acceso revocado en todos sus túneles")
+        if operator and operator["restricted"]:
+            projects = [repr(path) + (" · socket disponible" if path in operator["prepared"]
+                                     else " · pendiente de preparación")
+                        for path in operator["projects"]]
+            lines.extend(["Restringido · Linux " + operator["linux_user"] + " · Sin administración",
+                          "Proyectos · " + (", ".join(projects) or "Ninguno"),
+                          "Integraciones autorizadas, inactivas sin perfil aislado · "
+                          + (", ".join(operator["integrations"]) or "Ninguna")])
+            if operator.get("github_ready"):
+                lines.append("GitHub · Perfil separado para consultar issues. Se valida en cada consulta.")
+        else:
+            lines.append("Compartido · Cuenta Linux principal, proyectos y credenciales compartidos")
+        return lines
+
     def tunnel_controls(self, status, rows):
         many = len(rows) > 1
         service = (status.get("service") or {}).get("active")
@@ -1966,7 +1989,8 @@ class Administration:
         if reason and not (live and reason == "jobs_or_cleanup_unconfirmed" and not status.get("reconnect_fenced")):
             return []
         options = []
-        if service in ("active", "inactive", "failed") and all(
+        revoked = any((row.get("operator") or {}).get("revoked") for row in rows)
+        if not revoked and service in ("active", "inactive", "failed") and all(
                 row["state"] == "stopped" and not row["enabled"] for row in rows):
             options.append(("start-tunnel", "Iniciar todos" if many else "Iniciar"))
         elif live and all(row["enabled"] and row["state"] in ({"running"} if many else {"running", "retrying"})
@@ -1974,7 +1998,7 @@ class Administration:
             options.append(("stop-tunnel", "Detener todos" if many else "Detener"))
         if all(row["browser"] for row in rows):
             options.append(("revoke-tunnel", "Quitar permiso a todos" if many else "Quitar permiso"))
-        elif not any(row["browser"] for row in rows) and (not reason or status.get("browser_global")):
+        elif not revoked and not any(row["browser"] for row in rows) and (not reason or status.get("browser_global")):
             options.append(("grant-tunnel", "Conceder permiso a todos" if many else "Conceder permiso"))
         return options
 
@@ -2037,16 +2061,19 @@ class Administration:
             self.ui.show("Túneles", ["Túnel sin confirmar. Vuelve a la lista."])
             return
         if choice == "manage-tunnel":
+            row = rows[target]
+            operator = [("operator-tunnel", "Permisos y revocación del operador")] if row.get("operator") else []
             choice = self.ui.menu("Administrar túnel", [
+                *operator,
                 ("rename-tunnel", "Asignar nombre local"), ("renew-tunnel", "Renovar API key"),
                 ("remove-tunnel", "Eliminar túnel"), ("back", "Volver")],
-                descriptions=[self.tunnel_label(target, rows[target])])
+                descriptions=[self.tunnel_label(target, row), *self.tunnel_access(row)])
             if choice in (None, "back"):
                 return
             if choice == "rename-tunnel":
                 self.action(choice, target)
                 return
-        if choice in ("add-tunnel", "renew-tunnel", "remove-tunnel"):
+        if choice in ("add-tunnel", "renew-tunnel", "remove-tunnel", "operator-tunnel"):
             self.tunnel_credentials(choice, status, target)
             return
 
@@ -2057,26 +2084,33 @@ class Administration:
             return
         operation = choice.removesuffix("-tunnel")
         effect = {
-            "grant": "Autoriza terminal, Jobs y evidencias al usuario WorkOS con los permisos del usuario WSL.",
-            "revoke": "Bloquea solicitudes nuevas. Los clientes y los Jobs admitidos continúan.",
+            "grant": "Autoriza terminal, Jobs y evidencias con los permisos de cada operador.",
+            "revoke": "Bloquea solicitudes nuevas e interrumpe Jobs de identidades distintas de la principal.",
             "start": "Inicia los clientes seleccionados con sus permisos actuales.",
-            "stop": "Detiene los clientes seleccionados. El servicio, los permisos y los Jobs se conservan.",
+            "stop": "Detiene clientes e interrumpe sus Jobs de identidades distintas de la principal.",
         }
-        if self.ui.confirm(controls[choice], [*urls, effect[operation]]):
+        lines = []
+        for url in urls:
+            lines.append(url)
+            if operation == "grant":
+                lines.extend(self.tunnel_access(rows[url]))
+        if self.ui.confirm(controls[choice], [*lines, effect[operation]]):
             args = urls if target else ["--all", *urls]
             self.action("control-tunnel", status["revision"], operation, *args)
 
     def tunnel_credentials(self, choice, status, target):
         title = {"add-tunnel": "Agregar túnel", "renew-tunnel": "Renovar API key",
+                 "operator-tunnel": "Administrar operador",
                  "remove-tunnel": "Eliminar túnel"}[choice]
         active = status["service"]["active"]
         reason = self.service_blocker(status)
         if reason or active not in ("active", "inactive"):
             self.ui.show(title, [self.service_message(reason or "service_transition")])
             return
-        lines = [target or "Registra la URL MCP en el mismo entorno WorkOS.",
-                 "Borra su clave y permiso local. La autorización externa se conserva." if choice == "remove-tunnel"
-                 else "Usa una clave restringida a Tunnels Read + Use. Se guardará en la instancia privada."]
+        effects = {"remove-tunnel": "Retira la clave y el permiso local. Conserva operador, proyectos e historial.",
+                   "operator-tunnel": "Los cambios se aplican a todos los túneles de este operador."}
+        lines = [target or "Elige la identidad WorkOS y registra la URL MCP.",
+                 effects.get(choice, "Usa una clave restringida a Tunnels Read + Use. Se guardará en la instancia privada.")]
         if active == "active":
             lines.append("Se detendrá el servicio con todos sus túneles si la cola está libre. "
                          "Los permisos se conservan. Vuelve a iniciarlo al terminar.")

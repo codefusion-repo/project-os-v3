@@ -96,7 +96,15 @@ Abre el Job en **Job Monitor**. Si ya terminó, busca en **Ver historial**. En *
 
 ### Conectar otras cuentas al mismo Bridge
 
-Todas comparten el usuario de WorkOS, el terminal, las sesiones, la cola y el historial. Para cada cuenta, usa un túnel propio y añade su URL a WorkOS sin quitar la anterior. Espera a que terminen los Jobs y el mantenimiento antes de elegir **Integraciones → Local Bridge → Agregar túnel**. La parada afecta a todos los túneles hasta que los reinicies. Repite la autorización y comprueba cada conexión por separado.
+Cada túnel tiene una URL MCP y una API key propias. Registra su URL en el AuthKit correspondiente sin quitar las anteriores. Espera a que terminen los Jobs y el mantenimiento. En **Integraciones → Local Bridge → Agregar túnel**, elige la identidad principal o indica el emisor AuthKit y el WorkOS User ID. La parada afecta a todos los túneles. El alta deja el cliente detenido y sin permiso Browser hasta que lo autorices.
+
+| Opción | Identidad | Ejecución |
+|---|---|---|
+| Principal | Heredada o escrita explícitamente | Cuenta Linux y registros del operador principal |
+| Independiente | Otro par de emisor y usuario | Cuenta Linux principal, con acceso pleno a sus archivos, sesiones y herramientas. Historial de Jobs propio |
+| Restringido · experimental | Otro par de emisor y usuario | UID separado y proyectos seleccionados. Requiere [preparación en Linux](local-bridge/SECURITY.md#operadores-restringidos) |
+
+Todos los túneles de la misma identidad conservan sus permisos. Revisa el resumen antes de confirmar. Desde la ficha del túnel, **Opciones avanzadas → Permisos y revocación del operador** permite cambiar proyectos e integraciones o revocar la identidad en todos sus túneles. Quitar un túnel conserva la cuenta y el historial. Usa el entorno compartido solo con personas a quienes confiarías tu cuenta Linux completa.
 
 </details>
 

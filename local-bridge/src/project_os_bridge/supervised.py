@@ -223,6 +223,7 @@ def start_bridge(bridge_cmd, tunnel_cmd, env, tunnel_env, verifier, extra):
                 port = listener.getsockname()[1]
                 cmd = tunnel_cmd.copy()
                 cmd[cmd.index("--mcp.server-url") + 1] = f"https://127.0.0.1:{port}/mcp"
+                cmd[cmd.index("--mcp.oauth-trusted-origin") + 1] = verifier.for_resource(resource).issuer
                 cmd.extend(["--health.listen-addr", "127.0.0.1:0"])
                 client_env = dict(tunnel_env, CONTROL_PLANE_TUNNEL_ID=resource.rsplit("/", 1)[-1],
                                   CONTROL_PLANE_API_KEY=key)

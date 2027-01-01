@@ -36,10 +36,14 @@ class AuthTests(unittest.TestCase):
     def setUp(self):
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root=Path(temp.name).resolve()
+        self.root=Path(temp.name).resolve() / "state"
+        self.root.mkdir(mode=0o700)
         self.flag=self.root/"allow-browser"
         self.flag.touch(mode=0o600)
         from project_os_bridge.maintenance import save, TUNNEL_CONTROLS
+        service = self.root.parent / "service"
+        service.mkdir(mode=0o700)
+        save(service / "tunnels.json", {RESOURCE + "_other": "synthetic-second-key"})
         save(self.root / TUNNEL_CONTROLS, {url: {"name": "", "enabled": True, "browser": True}
                                           for url in (RESOURCE, RESOURCE + "_other")})
         self.jwks=JWKS(ISSUER)

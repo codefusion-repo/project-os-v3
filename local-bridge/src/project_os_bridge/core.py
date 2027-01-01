@@ -1,4 +1,4 @@
-"""Private SQLite queue and observations for the single authenticated operator."""
+"""Private SQLite queue with per-operator ownership and shared checkout reservations."""
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import base64
@@ -264,7 +264,8 @@ class Jobs:
 
     def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, create_cwd=False,
                visual=None, android_qa=None, resolve_android=None, memory_binding=None, origin=None,
-               initiator=None, authorize=lambda: None):
+               initiator=None, authorize=lambda: None, tunnel_grant=None):
+        from . import operators
         payload = terminal_input(command, cwd, stdin)
         if type(create_cwd) is not bool:
             raise ValueError("INVALID_CREATE_CWD")
@@ -282,6 +283,11 @@ class Jobs:
         # Keep the original conversation grant on replay, outside the client input fingerprint.
         if memory_binding is not None:
             payload["memory_binding"] = memory_binding
+        if tunnel_grant is not None:
+            payload["tunnel_grant"] = tunnel_grant
+        # Check before pinning hardware, resolving any untrusted cwd or admitting a Job.
+        if actor.startswith(operators.PREFIX):
+            operators.job_access(self.root.parent, actor, payload)
 
         def replay(conn):
             authorize()

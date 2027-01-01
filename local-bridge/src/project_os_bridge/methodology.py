@@ -69,7 +69,7 @@ def document(root, repository, revision, path):
             "blob_sha": blob, "content": content}
 
 
-def build_context(kit, installed, *, expected_revision=None):
+def build_context(kit, installed, *, expected_revision=None, official_only=False):
     checkout(kit, CANONICAL)
     installed = commit(kit, installed)
     if expected_revision is not None and expected_revision != installed:
@@ -78,6 +78,8 @@ def build_context(kit, installed, *, expected_revision=None):
               "installed_revision": installed,
               "documents": [document(kit, CANONICAL, installed, "PROJECT_OS.md")],
               "provenance": "local_reviewed_installation_git_objects"}
+    if official_only:
+        return result
     item = result["documents"][0]
     text, identity = methodology_store.effective(item["content"])
     if identity:
@@ -96,6 +98,7 @@ def installed_receipt():
     return receipt(venv)
 
 
-def installed_context(*, expected_revision=None):
+def installed_context(*, expected_revision=None, official_only=False):
     revision = installed_receipt()["sha"]
-    return build_context(Path(sys.prefix).parents[1], revision, expected_revision=expected_revision)
+    return build_context(Path(sys.prefix).parents[1], revision, expected_revision=expected_revision,
+                         official_only=official_only)

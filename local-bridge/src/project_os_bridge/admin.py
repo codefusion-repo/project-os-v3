@@ -506,7 +506,7 @@ def main():
     commands.add_parser("status")
     commands.add_parser("tunnels")
     commands.add_parser("add-tunnel")
-    for verb in ("remove", "renew", "rename"):
+    for verb in ("remove", "renew", "rename", "operator"):
         commands.add_parser(verb + "-tunnel").add_argument("resource")
     commands.add_parser("verify-tunnel").add_argument("resource", nargs="?")
     control = commands.add_parser("control-tunnel")
@@ -700,12 +700,15 @@ def main():
             from .tunnels import inventory
             service = snapshot(prepared_unit(root))
             active = service["active"] == "active" and not service["pending_job"]
-            result = inventory(root, verifier, active, verify=action == "verify-tunnel",
+            result = inventory(root, verifier, active, details="PROJECT_OS_JOB_EVIDENCE" not in os.environ,
+                               verify=action == "verify-tunnel",
                                target=getattr(args, "resource", None))
-        elif action in ("add-tunnel", "renew-tunnel", "rename-tunnel", "remove-tunnel"):
-            from .tunnels import add_interactive, change, select
+        elif action in ("add-tunnel", "renew-tunnel", "rename-tunnel", "remove-tunnel", "operator-tunnel"):
+            from .tunnels import add_interactive, change, operator_interactive, select
             try:
-                if action == "remove-tunnel":
+                if action == "operator-tunnel":
+                    operator_interactive(maintenance, args.resource)
+                elif action == "remove-tunnel":
                     change(maintenance, verifier.resource, args.resource)
                 elif action == "rename-tunnel":
                     name = input("Nombre local (vacío para usar el ID): ").strip()

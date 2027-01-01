@@ -37,7 +37,7 @@ from .android_grants import PACKAGE_PATTERN, installed_grant
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, database_busy, digest
 from .diagnostics import Diagnostics, Section
-from . import memory
+from . import memory, operators
 from .memory_scope import Conversation
 from .github_context import read_context
 from .maintenance import Maintenance, TERMINAL as MAINTENANCE_TERMINAL
@@ -46,7 +46,7 @@ from .readiness import read_metadata, verify_metadata
 from .security import Audit, RequestGate
 from .visual_plan import Control, Motion
 from .worker import reconcile, run_pending
-from .workos_auth import SCOPE, Verifier, load_config, private_directory, private_file
+from .workos_auth import SCOPE, load_config, private_directory, private_file
 
 
 WAIT_LIMIT = 30
@@ -133,7 +133,15 @@ def maintenance_pending(maintenance):
 
 
 class BridgeServer(MCPServer):
+    async def list_tools(self, *args, **kwargs):
+        tools = await super().list_tools(*args, **kwargs)
+        record = operators.access(self.operator_root, self.actor)
+        return [tool for tool in tools if operators.permits(self.operator_root, record, tool.name)]
+
     async def call_tool(self, name, arguments, context=None):
+        record = operators.access(self.operator_root, self.actor)
+        if not operators.permits(self.operator_root, record, name):
+            raise ToolError("DENIED")
         # The SDK accepts unknown arguments by default. A typo in a write
         # request must not silently discard part of the intended operation.
         schema = next((tool.input_schema for tool in await self.list_tools() if tool.name == name), None)
@@ -171,15 +179,19 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                         "required_scopes": [SCOPE], "validate_token_resource": True,
                     }))
     artifacts = Artifacts(jobs)
+    mcp.operator_root = jobs.root.parent
+    mcp.actor = verifier.operator
 
     def principal():
         token = get_access_token()
         revision = tunnel_revision(verifier)
         if (revision is None or token is None or token.subject != verifier.subject
+                or token.resource != verifier.resource or not token.claims or token.claims.get("iss") != verifier.issuer
                 or token.client_id != verifier.client_id or SCOPE not in token.scopes
                 or token.expires_at is None or token.expires_at <= time.time()):
             raise PermissionError("DENIED")
-        return token.subject, revision
+        operators.access(jobs.root.parent, verifier.operator)
+        return verifier.operator, revision
 
     def actor_for_request():
         try:
@@ -210,6 +222,15 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
     async def health() -> dict:
         """Observe authenticated availability, installed revision and queue recovery."""
         def collect():
+            profile = operators.access(jobs.root.parent, verifier.operator)
+            if profile and profile["restricted"]:
+                from . import isolation
+                ready = [p for p in profile["projects"] if isolation.available(profile, p)]
+                return {"status": "ready" if ready else "limited", "execution_ready": bool(ready),
+                        "execution_scope": "restricted", "projects": profile["projects"],
+                        "ready_projects": ready, "maintenance_available": False,
+                        "requested_integrations": profile["integrations"],
+                        "configured_integrations": ["github"] if operators.github_profile(jobs.root.parent, profile) else []}
             try:
                 receipt = installed_receipt()
             except (OSError, ValueError):
@@ -242,7 +263,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                                  "action": "retry_health" if queue_busy else
                                  "reconcile_job_then_verify_effects" if recovering else None},
                     "maintenance_state": maintenance_state,
-                    "maintenance_available": maintenance is not None and not queue_busy and not busy and not recovering
+                    "maintenance_available": not profile and maintenance is not None and not queue_busy and not busy and not recovering
                     and maintenance.enabled(),
                     "scope": "local_observation"}
         return await call(collect)
@@ -287,7 +308,8 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                                   create_cwd: StrictBool = False,
                                   android_qa: AndroidQA | None = None,
                                   visual_ttl_ms: Annotated[StrictInt, Field(ge=100, le=30000)] | None = None) -> dict:
-        """Queue native argv or an explicit POSIX shell script. Runs as the service user.
+        """Queue native argv or an explicit POSIX shell script under the operator's execution policy.
+        For restricted access use an exact ready project from health. Inside the Job its root is /project.
         Set create_cwd to create a missing directory under an existing parent when dispatched.
         Commands may affect local and remote state. Reuse the request key only for identical input.
         For authorized Android QA choose exactly one destination. Use emulator="auto"
@@ -309,6 +331,10 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         """
         actor = actor_for_request()
 
+        profile = operators.access(jobs.root.parent, actor)
+        if profile and profile["restricted"] and (android_qa or visual_ttl_ms or create_cwd):
+            raise ToolError("DENIED")
+        grant = {"resource": verifier.resource, "revision": principal()[1]} if profile else None
         target = android_qa.model_dump(exclude_none=True) if android_qa is not None else None
         if target and target.get("actions"):
             try:
@@ -324,7 +350,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
             actor, command, cwd, request_key, stdin, label,
             create_cwd=create_cwd, visual=visual, android_qa=target, resolve_android=pin_target,
             memory_binding=chat.current(jobs) if chat else "", origin="chatgpt",
-            authorize=principal)))
+            authorize=principal, tunnel_grant=grant)))
 
     def visual_binding():
         token = get_access_token()
@@ -424,7 +450,12 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
     @mcp.tool(annotations=Read)
     async def methodology_context(expected_revision: StrictStr | None = None) -> dict:
         """Read the effective PROJECT_OS.md. A local edit has an official base blob and a separate SHA-256."""
-        return await call(lambda: installed_context(expected_revision=expected_revision))
+        def read():
+            profile = operators.access(jobs.root.parent, verifier.operator)
+            if profile and profile["restricted"]:
+                return installed_context(expected_revision=expected_revision, official_only=True)
+            return installed_context(expected_revision=expected_revision)
+        return await call(read)
 
     def maintenance_authorized():
         principal()
@@ -507,8 +538,15 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     @mcp.tool(annotations=ExternalRead)
     async def github_context(repository: StrictStr, numbers: IssueNumbers) -> dict:
-        """Read only grouped GitHub issues and comments through the installation's native gh session."""
-        return await call(lambda: read_context(repository, numbers, authorize=principal))
+        """Read GitHub issues and comments with the authorized native gh profile."""
+        def read():
+            actor, _ = principal()
+            record = operators.access(jobs.root.parent, actor)
+            if record and record["restricted"]:
+                request = operators.github_reader(jobs.root.parent, actor, record, repository)
+                return read_context(repository, numbers, authorize=principal, request=request)
+            return read_context(repository, numbers, authorize=principal)
+        return await call(read)
 
     return mcp
 
@@ -525,7 +563,12 @@ class LocalAuthorizationMiddleware:
         # AuthenticationMiddleware has already verified the bearer token.
         if (scope["type"] == "http" and scope["path"] == "/mcp"
                 and isinstance(scope.get("user"), AuthenticatedUser)):
-            if self.primary is None or not tunnel_enabled(self.verifier):
+            try:
+                operators.access(self.verifier.state_dir.parent, self.verifier.operator)
+                allowed = self.primary is not None and tunnel_enabled(self.verifier)
+            except PermissionError:
+                allowed = False
+            if not allowed:
                 response = JSONResponse({"error": "local_access_revoked"}, status_code=403)
                 await response(scope, receive, send)
                 return
@@ -591,7 +634,7 @@ def build_http_app(verifier, jobs, *, audit=None, limit=120, listeners=None, pro
     for port, resource in listeners.items():
         if port in apps:
             raise ValueError("Duplicate local listener")
-        scoped = Verifier(verifier.issuer, resource, verifier.subject, verifier.state_dir, jwks=verifier.jwks)
+        scoped = verifier.for_resource(resource)
         apps[port] = resource_app(scoped, jobs, verifier, **services)
 
     @asynccontextmanager

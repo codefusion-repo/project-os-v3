@@ -27,6 +27,7 @@ FLAG = "allow-remote-maintenance"
 FLAGS = ("allow-browser",)
 TUNNEL_CONTROLS = "tunnel-controls.json"
 TUNNEL_BROWSER = "browser"
+TUNNEL_IDENTITIES = 1
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 UNIT = "project-os-bridge-maintenance.service"
@@ -222,6 +223,17 @@ def revoke_browser(root):
 
 def read_json(path, limit=16384):
     return json.loads(private_bytes(path, limit), object_pairs_hook=unique)
+
+
+def require_rollback_tunnels(root, source):
+    """Do not activate a predecessor that understands only inherited identities."""
+    if f"TUNNEL_IDENTITIES = {TUNNEL_IDENTITIES}" in source.splitlines():
+        return
+    path = root / "service/tunnels.json"
+    if os.path.lexists(path):
+        records = read_json(path)
+        if not isinstance(records, dict) or any(not isinstance(key, str) for key in records.values()):
+            raise PermissionError("Rollback cannot preserve tunnel identities")
 
 
 def sync_dir(path):
@@ -1170,6 +1182,8 @@ class Maintenance:
                 # A rollback that removes the remote maintenance API needs local
                 # recovery instead; don't strand the operator without status.
                 source = git(self.kit, "show", target + ":local-bridge/src/project_os_bridge/maintenance.py")
+                with diagnostic_step("runtime_profile"):
+                    require_rollback_tunnels(self.root, source)
                 if f'TUNNEL_BROWSER = "{TUNNEL_BROWSER}"' not in source.splitlines():
                     with diagnostic_step("runtime_profile"):
                         selection = f'TUNNEL_CONTROLS = "{TUNNEL_CONTROLS}"' in source.splitlines()

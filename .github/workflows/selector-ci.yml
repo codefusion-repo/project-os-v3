@@ -10,6 +10,19 @@ permissions:
   contents: read
 
 jobs:
+  operator-linux:
+    if: github.repository == 'codefusion-repo/project-os-v3' && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test Linux operator isolation on a disposable runner
+        run: bash local-bridge/scripts/ci-operator.sh
+
   usb-windows:
     runs-on: windows-2022
     timeout-minutes: 5

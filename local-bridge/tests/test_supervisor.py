@@ -87,7 +87,8 @@ class LifecycleTests(unittest.TestCase):
         failed.poll.return_value = 1
         primary = "https://api.openai.com/v1/mcp/tunnel_a"
         extra = primary + "_b"
-        verifier = SimpleNamespace(resource=primary, issuer="issuer")
+        verifier = SimpleNamespace(resource=primary, issuer="issuer",
+                                   for_resource=lambda url: SimpleNamespace(resource=url, issuer="second"))
         env = {"CONTROL_PLANE_TUNNEL_ID": "tunnel_a", "CONTROL_PLANE_API_KEY": "synthetic-a"}
         launches = []
 
@@ -98,7 +99,8 @@ class LifecycleTests(unittest.TestCase):
             return [bridge, first, failed, second][len(launches) - 1]
 
         def metadata(context, port):
-            return {"resource": primary if port == 8765 else extra, "authorization_servers": ["issuer"]}
+            return {"resource": primary if port == 8765 else extra,
+                    "authorization_servers": ["issuer" if port == 8765 else "second"]}
 
         with (patch("socket.socket") as sock,
               patch("project_os_bridge.supervised.read_metadata", side_effect=metadata),
@@ -106,12 +108,15 @@ class LifecycleTests(unittest.TestCase):
               patch("project_os_bridge.supervised.time.monotonic", side_effect=range(0, 100, 3)),
               patch.object(stop, "wait")):
             sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 19443)
-            supervise(["bridge"], ["client", "--mcp.server-url", "https://127.0.0.1:8765/mcp"],
+            supervise(["bridge"], ["client", "--mcp.server-url", "https://127.0.0.1:8765/mcp",
+                                   "--mcp.oauth-trusted-origin", "issuer"],
                       {}, env, Mock(), verifier, stop, extra={extra: "synthetic-b"})
         self.assertEqual([cmd[0] for cmd, _ in launches], ["bridge", "client", "client", "client"])
         self.assertEqual(launches[0][1]["env"], {})
         self.assertEqual(launches[1][1]["env"], env)
+        self.assertEqual(launches[1][0][-1], "issuer")
         for cmd, kwargs in launches[2:]:
+            self.assertEqual(cmd[cmd.index("--mcp.oauth-trusted-origin") + 1], "second")
             self.assertIn("https://127.0.0.1:19443/mcp", cmd)
             self.assertIn("127.0.0.1:0", cmd)
             self.assertNotIn("synthetic-b", cmd)
@@ -472,7 +477,8 @@ class TunnelControlTests(unittest.TestCase):
                 if removed == self.one:
                     self.assertFalse(tunnel_enabled(self.verifier))
                     with patch("socket.socket"), patch("project_os_bridge.supervised.subprocess.Popen"):
-                        _, clients = start_bridge([], ["client", "--mcp.server-url", "fixture"], {},
+                        _, clients = start_bridge([], ["client", "--mcp.server-url", "fixture",
+                                                       "--mcp.oauth-trusted-origin", self.verifier.issuer], {},
                             {"CONTROL_PLANE_API_KEY": ""}, self.verifier, {kept: "synthetic"})
                         self.assertEqual([client.resource for client in clients], [kept])
                         clients[0].port = 19443

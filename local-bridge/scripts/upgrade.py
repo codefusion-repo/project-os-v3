@@ -698,6 +698,15 @@ def restore(venv, backup, active, sha, bound_python, root=None):
                 raise ValueError("Candidate identity mismatch")
     else:
         validate_prior(prior, venv, venv, bound_python)
+    if root is not None and os.path.lexists(root / "service/tunnels.json"):
+        # Also guard an explicit local restore outside remote maintenance.
+        target = prior["reviewed"]["sha"]
+        if not SHA.fullmatch(target):
+            raise ValueError("Invalid rollback revision")
+        relative = "local-bridge/src/project_os_bridge/maintenance.py"
+        kit = venv.parent.parent
+        source = git(kit, "show", target + ":" + relative)
+        run_path(str(kit / relative))["require_rollback_tunnels"](root, source)
     tx["phase"] = "restoring"
     save_json(active, tx)
     if previous_present:

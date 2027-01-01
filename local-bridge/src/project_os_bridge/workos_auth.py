@@ -66,7 +66,8 @@ def observe_auth(outcome):
 
 def validate_issuer(issuer):
     # Staging/hosted AuthKit only; no userinfo, port, query, path or custom hosts.
-    if not isinstance(issuer, str) or not re.fullmatch(r"https://[a-z0-9-]+\.authkit\.app", issuer):
+    if not isinstance(issuer, str) or not re.fullmatch(
+            r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.authkit\.app", issuer):
         raise ValueError("Expected exact HTTPS hosted AuthKit issuer")
     return issuer
 
@@ -154,10 +155,26 @@ class Verifier:
         self.issuer = validate_issuer(issuer)
         self.resource = validate_resource(resource)
         self.subject = validate_subject(subject)
+        self.operator = self.subject  # Existing primary Jobs, artifacts and memory keep their owner.
         self.client_id = CLIENT_ID
         private_directory(state_dir)
         self.state_dir = state_dir
+        if jwks is not None and jwks.url != self.issuer + "/oauth2/jwks":
+            raise ValueError("Signing keys belong to another issuer")
         self.jwks = jwks if jwks is not None else JWKS(issuer)
+
+    def for_resource(self, resource):
+        """Resolve the registered identity before accepting requests on this socket."""
+        from .operators import operator_id
+        from .tunnels import identity
+
+        if resource == self.resource:
+            return self
+        issuer, subject = identity(self, resource)
+        keys = self.jwks if issuer == self.issuer else None
+        scoped = Verifier(issuer, resource, subject, self.state_dir, jwks=keys)
+        scoped.operator = operator_id(issuer, subject, self.issuer, self.subject)
+        return scoped
 
     def access_stamp(self):
         try:

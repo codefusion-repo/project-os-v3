@@ -142,13 +142,14 @@ class MaintenanceTests(unittest.TestCase):
     def authorized_verifier(self, service):
         resource = "https://api.openai.com/v1/mcp/tunnel_fixture"
         m.save(service.state / m.TUNNEL_CONTROLS, {resource: {"enabled": True, "browser": True, "name": ""}})
-        return SimpleNamespace(subject="fixture", client_id="fixture-client", state_dir=service.state,
+        return SimpleNamespace(operator="fixture", subject="fixture", client_id="fixture-client", state_dir=service.state,
                                enabled=service.enabled, issuer="https://issuer.example", resource=resource)
 
     def assert_mcp_admission(self, service, *, ready, state, request_state=None):
         verifier = self.authorized_verifier(service)
         server = authenticated.build_server(verifier, Jobs(service.state), maintenance=service)
         token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
+                                resource=verifier.resource, claims={"iss": verifier.issuer},
                                 scopes=[authenticated.SCOPE], expires_at=time.time() + 60)
 
         def tool(name, **args):
@@ -752,6 +753,7 @@ class MaintenanceTests(unittest.TestCase):
         verifier = self.authorized_verifier(service)
         server = authenticated.build_server(verifier, jobs, maintenance=service)
         token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
+                                resource=verifier.resource, claims={"iss": verifier.issuer},
                                 scopes=[authenticated.SCOPE], expires_at=time.time() + 60)
         args = {"command": ["pwd"], "cwd": str(self.kit), "request_key": "late-admission"}
         native = []

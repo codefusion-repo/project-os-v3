@@ -22,7 +22,7 @@ from .core import (DB_TIMEOUT, LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WIT
                    WORKER_DB_TIMEOUT, checkout_scope, database_busy, now)
 from .credential_output import OutputGuard
 from .job_tracking import delegation
-from . import methodology_store
+from . import methodology_store, operators
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
 from .process_owner import identity, ordinary_ruleset
@@ -127,6 +127,11 @@ def observe(jobs, row):
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     if boot != saved["boot"]:
         return "boot_changed", None
+    if saved.get("isolated"):
+        from . import isolation
+        if isolation.quiescent(jobs.logs / row["id"] / "isolated.json"):
+            return "confirmed", None
+        return "unconfirmed", None
     if boundary_quiescent(jobs.logs / row["id"] / "boundary.json"):
         return "confirmed", None
     return "unconfirmed", None
@@ -154,7 +159,8 @@ def reconcile(jobs, actor, ident, *, authorize=lambda: None, automatic=False):
         result = jobs.status(row)
         if row["state"] == "INTERRUPTED" and row["cleanup"] == "unconfirmed" and row["process"] is not None:
             saved = json.loads(row["process"])
-            result["owner_observed"] = identity(saved["pid"]) == saved
+            result["owner_observed"] = identity(saved["pid"]) == {
+                key: value for key, value in saved.items() if key != "isolated"}
         return result
 
 
@@ -220,6 +226,30 @@ def dispatch(jobs, job, enabled, ruleset=None):
 
     path = jobs.logs / ident
     payload = json.loads(job["input"])
+    actor = job["principal"]
+    profile = None
+    if actor.startswith(operators.PREFIX):
+        service_enabled = enabled
+        try:
+            profile = operators.job_access(jobs.root.parent, actor, payload)
+            if profile and payload["cwd"] != job["cwd"]:
+                raise PermissionError("DENIED")
+        except (OSError, ValueError):
+            finish("FAILED", cleanup="not_started", error="OPERATOR_UNAVAILABLE")
+            return
+
+        def enabled():
+            if not service_enabled():
+                return False
+            try:
+                return (operators.tunnel_active(jobs.root, payload)
+                        and operators.job_access(jobs.root.parent, actor, payload) == profile)
+            except (OSError, ValueError):
+                return False
+
+        if not enabled():
+            finish("INTERRUPTED", cleanup="not_started", error="SERVICE_STOPPED_OR_REVOKED")
+            return
     prefix = bytearray() if delegation(payload["argv"]) else None
     retained = {"stdout": 0, "stderr": 0}
     capture = dict.fromkeys(retained, 0)
@@ -286,11 +316,18 @@ def dispatch(jobs, job, enabled, ruleset=None):
                 android = resources.enter_context(attach_android(selection, active, grant, viewer, path))
                 env[ANDROID_FD] = str(android.fileno())
                 inherited += (android.fileno(),)
-            elif ruleset is not None:
+            elif ruleset is not None and not profile:
                 inherited += (ruleset,)
+            if profile:
+                from . import isolation
+                env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+                command = isolation.owner_command(profile, job["cwd"], control, result_path, payload["argv"])
+            else:
+                command = [sys.executable, "-I", str(Path(__file__).with_name("process_owner.py")),
+                           str(control), str(result_path), str(ruleset if ruleset is not None else -1),
+                           *payload["argv"]]
             owner = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).with_name("process_owner.py")),
-                 str(control), str(result_path), str(ruleset if ruleset is not None else -1), *payload["argv"]],
+                command,
                 cwd=job["cwd"], env=env, stdin=stdinput, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, pass_fds=inherited, start_new_session=True)
             for client in (producer, android):
@@ -302,7 +339,9 @@ def dispatch(jobs, job, enabled, ruleset=None):
             control = None
             process = identity(owner.pid)
             effective_cwd = os.readlink(f"/proc/{owner.pid}/cwd") if process is not None else None
-            if process is not None and enabled():
+            if process is not None and profile:
+                process["isolated"] = True
+            elif process is not None and enabled():
                 record_boundary(path / "boundary.json", owner.pid)
             cwd_matches = True
             if created is not None and effective_cwd == str(directory):

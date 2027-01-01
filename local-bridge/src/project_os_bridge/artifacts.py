@@ -5,11 +5,13 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import pwd
 import stat
 import tempfile
 import uuid
 
 from .core import ID, now
+from . import operators
 from .private_paths import private_directory, private_file
 
 MAX_INLINE = 48 * 1024
@@ -18,6 +20,42 @@ BLOCK = 1024 * 1024
 
 def stamp(s):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def open_source(root, actor, cwd, source):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    record = operators.access(root, actor)
+    if not record or not record["restricted"]:
+        return os.open(source, flags), os.getuid()
+    operators.check_project(root, record, cwd)
+    try:
+        parts = source.relative_to(cwd).parts
+        uid = pwd.getpwnam(record["linux_user"]).pw_uid
+    except (KeyError, ValueError):
+        raise PermissionError("DENIED") from None
+    if not parts or ".." in parts or any(p.startswith(".") for p in parts) or uid in (0, os.getuid()):
+        raise PermissionError("DENIED")
+    # A service-side read must not follow renamed ancestors, links or mount points.
+    parent = os.open(cwd, flags | os.O_DIRECTORY)
+    try:
+        dev, ino = record["bindings"][cwd]
+        info = os.fstat(parent)
+        if (info.st_dev, info.st_ino) != (dev, ino):
+            raise PermissionError("DENIED")
+        for name in parts[:-1]:
+            child = os.open(name, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+            if os.fstat(parent).st_dev != dev:
+                raise PermissionError("DENIED")
+        fd = os.open(parts[-1], flags, dir_fd=parent)
+        info = os.fstat(fd)
+        if info.st_dev != dev or info.st_nlink != 1:
+            os.close(fd)
+            raise PermissionError("DENIED")
+        return fd, uid
+    finally:
+        os.close(parent)
 
 
 class Artifacts:
@@ -55,10 +93,10 @@ class Artifacts:
             raise ValueError("INVALID_ARTIFACT_NAME")
         with self.locked():
             authorize()
-            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd, uid = open_source(self.jobs.root.parent, actor, cwd, source)
             with os.fdopen(fd, "rb") as data:
                 before = os.fstat(fd)
-                if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
+                if not stat.S_ISREG(before.st_mode) or before.st_uid != uid:
                     raise ValueError("ARTIFACT_REGULAR_OWNER_FILE_REQUIRED")
                 sha = hashlib.sha256()
                 self.read_source(data, before, authorize, sha.update)
