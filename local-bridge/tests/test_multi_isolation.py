@@ -192,7 +192,12 @@ class LiveOperator(unittest.TestCase):
                     try:
                         os.write(start, b"1")
                         self.assertTrue(select.select([owner.stdout], [], [], 12)[0])
-                        self.assertEqual(owner.stdout.readline(), b"checked\n")
+                        line = owner.stdout.readline()
+                        if not line:
+                            _, diagnostic = owner.communicate(timeout=10)
+                            self.fail((result.read_text() if result.exists() else "missing outcome",
+                                       diagnostic.decode(errors="replace")[-480:]))
+                        self.assertEqual(line, b"checked\n")
                         if cancel:
                             os.close(start)
                             start = None

@@ -169,21 +169,24 @@ def proxy(control, result, target, argv):
     marker = result.with_name("isolated.json")
     released = False
     code = error = None
+    stage = "CONNECT"
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
             channel.settimeout(4)
             channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             channel.connect(f"/run/{target[0]}.sock")
+            stage = "PEER"
             record_group(channel, target, marker)
             if not select.select([control], [], [], 0)[0]:
                 payload = json.dumps(argv).encode()
+                stage = "LAUNCH"
                 released = True
                 require(socket.send_fds(channel, [b"J"], [0, 1, 2]) == 1)
                 channel.sendall(EXIT.pack(len(payload)) + payload)
                 if channel in select.select([control, channel], [], [])[0]:
                     code, = EXIT.unpack(read_exact(channel, EXIT.size))
-    except (OSError, ValueError, KeyError, StopIteration, struct.error):
-        error = "RESTRICTED_EXECUTION_FAILED"
+    except (OSError, ValueError, KeyError, StopIteration, struct.error) as exc:
+        error = f"ISOLATION_{stage}_{getattr(exc, 'errno', None) or 0}"
     if released:
         deadline = time.monotonic() + 5
         while not quiescent(marker):
@@ -268,7 +271,7 @@ NoExecPaths=+/project +/home/{user} +/tmp
 ExecStart=/usr/bin/python3 -I -B /operator.py serve {user} {binding[0]} {binding[1]}
 StandardInput=socket
 StandardOutput=null
-StandardError=null
+StandardError=journal
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -362,8 +365,16 @@ if __name__ == "__main__":
     if sys.argv[1] == "own":
         proxy(int(sys.argv[2]), Path(sys.argv[3]), json.loads(sys.argv[4]), sys.argv[5:])
     elif sys.argv[1] == "serve":
-        environment = validate_view(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
-        with socket.socket(fileno=0) as client:
-            serve(client, environment)
+        try:
+            environment = validate_view(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+            with socket.socket(fileno=0) as client:
+                serve(client, environment)
+        except Exception as exc:
+            # Only an internal line number and errno. Never log arguments, paths or child output.
+            frame = exc.__traceback__
+            while frame.tb_next and frame.tb_next.tb_frame.f_code.co_filename == __file__:
+                frame = frame.tb_next
+            print("ISOLATION_STOP", frame.tb_lineno, getattr(exc, "errno", None) or 0, file=sys.stderr)
+            sys.exit(1)
     elif sys.argv[1] == "prepare":
         prepare()
